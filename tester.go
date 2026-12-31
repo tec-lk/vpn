@@ -24,12 +24,15 @@ const (
 	defaultTargetSNI = "youtube.com"
 	defaultTestURL   = "http://cp.cloudflare.com/generate_204"
 	defaultMaxTest   = 1500
-	defaultBatchSize = 35
-	fetchTimeout     = 15 * time.Second
-	tcpTimeout       = 2 * time.Second
-	proxyTimeout     = 6 * time.Second
+	defaultBatchSize = 150
+	batchConcurrency = 4
+	fetchTimeout     = 10 * time.Second
+	tcpTimeout       = 1200 * time.Millisecond
+	proxyTimeout     = 4 * time.Second
 	maxFeedBytes     = 15 << 20 // 15 MiB per feed
-	baseListenPort   = 20000
+	baseListenPort   = 15000
+	portStride       = defaultBatchSize + 50
+	portSlotCount    = 40 // keeps local ports within 15000..22949
 )
 
 var validSSMethods = map[string]bool{
@@ -86,6 +89,7 @@ type config struct {
 }
 
 func main() {
+	startTime := time.Now()
 	cfg := config{
 		singBoxBin:    envStr("SINGBOX_BIN", "sing-box"),
 		sourcesFile:   envStr("SOURCES_FILE", "sources.txt"),
@@ -102,8 +106,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed to load sources from %s: %v\n", cfg.sourcesFile, err)
 		os.Exit(1)
 	}
-	fmt.Printf("Loaded %d source feeds | SNI=%s | allowInsecure=%v | requireTLS=%v\n",
-		len(sources), cfg.targetSNI, cfg.allowInsecure, cfg.requireTLS)
+	fmt.Printf("Loaded %d source feeds | SNI=%s | allowInsecure=%v | requireTLS=%v | maxTest=%d\n",
+		len(sources), cfg.targetSNI, cfg.allowInsecure, cfg.requireTLS, cfg.maxTest)
 
 	rawURIs := fetchAllSources(sources)
 	fmt.Printf("Fetched %d raw URI lines\n", len(rawURIs))
@@ -111,20 +115,18 @@ func main() {
 	nodes := parseAndDedup(rawURIs, cfg)
 	fmt.Printf("Parsed %d unique valid configs\n", len(nodes))
 	if len(nodes) == 0 {
-		writeOutputs(nil)
+		if err := writeOutputs(nil); err != nil {
+			fmt.Fprintf(os.Stderr, "failed writing outputs: %v\n", err)
+			os.Exit(1)
+		}
 		return
 	}
 
-	// Shuffle so MAX_TEST samples across all feeds rather than just the first source.
+	// Shuffle so MAX_TEST samples across all feeds instead of just the first source.
 	rand.Shuffle(len(nodes), func(i, j int) { nodes[i], nodes[j] = nodes[j], nodes[i] })
 
-	candidates := tcpPreFilter(nodes)
-	fmt.Printf("TCP pre-filter passed %d candidates (UDP protocols bypassed TCP check)\n", len(candidates))
-
-	if cfg.maxTest > 0 && len(candidates) > cfg.maxTest {
-		candidates = candidates[:cfg.maxTest]
-		fmt.Printf("Capped test batch at %d candidates\n", len(candidates))
-	}
+	candidates := tcpPreFilter(nodes, cfg.maxTest)
+	fmt.Printf("TCP pre-filter collected %d candidates (stopped early at MAX_TEST)\n", len(candidates))
 
 	working := testAllBatches(candidates, cfg)
 	fmt.Printf("Working configs passing HTTP 204 test: %d\n", len(working))
@@ -140,7 +142,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed writing outputs: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Println("Saved working.txt and working-base64.txt")
+	fmt.Printf("Saved working.txt and working-base64.txt in %s\n", time.Since(startTime).Round(time.Millisecond))
 }
 
 func envStr(key, fallback string) string {
@@ -196,7 +198,7 @@ func loadSources(path string) ([]string, error) {
 
 func fetchAllSources(sources []string) []string {
 	client := &http.Client{Timeout: fetchTimeout}
-	sem := make(chan struct{}, 10)
+	sem := make(chan struct{}, 12)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var all []string
@@ -246,7 +248,6 @@ func extractURIs(body string) []string {
 	if uris := scanLines(body); len(uris) > 0 {
 		return uris
 	}
-	// Try base64 decoding if no scheme prefixes were found in plain text.
 	compact := strings.Map(func(r rune) rune {
 		if r == '\r' || r == '\n' || r == ' ' || r == '\t' {
 			return -1
@@ -713,7 +714,6 @@ func parseSS(raw string) *node {
 		rest = rest[:idx]
 	}
 	if idx := strings.Index(rest, "?"); idx != -1 {
-		// Skip plugin-dependent SS links to keep testing clean.
 		if strings.Contains(rest[idx+1:], "plugin=") {
 			return nil
 		}
@@ -979,34 +979,52 @@ func mapInt(m map[string]any, key string) int {
 	}
 }
 
-func tcpPreFilter(nodes []*node) []*node {
-	sem := make(chan struct{}, 200)
+func tcpPreFilter(nodes []*node, limit int) []*node {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	jobs := make(chan *node)
+	go func() {
+		defer close(jobs)
+		for _, n := range nodes {
+			select {
+			case <-ctx.Done():
+				return
+			case jobs <- n:
+			}
+		}
+	}()
+
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var out []*node
+	dialer := net.Dialer{Timeout: tcpTimeout}
 
-	for _, n := range nodes {
-		if n.isUDP {
-			mu.Lock()
-			out = append(out, n)
-			mu.Unlock()
-			continue
-		}
+	for i := 0; i < 350; i++ {
 		wg.Add(1)
-		go func(item *node) {
+		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			conn, err := net.DialTimeout("tcp", net.JoinHostPort(item.host, strconv.Itoa(item.port)), tcpTimeout)
-			if err != nil {
-				return
+			for item := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				if !item.isUDP {
+					conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(item.host, strconv.Itoa(item.port)))
+					if err != nil {
+						continue
+					}
+					conn.Close()
+				}
+				mu.Lock()
+				if limit <= 0 || len(out) < limit {
+					out = append(out, item)
+					if limit > 0 && len(out) >= limit {
+						cancel()
+					}
+				}
+				mu.Unlock()
 			}
-			conn.Close()
-			mu.Lock()
-			out = append(out, item)
-			mu.Unlock()
-		}(n)
+		}()
 	}
 	wg.Wait()
 	return out
@@ -1022,20 +1040,28 @@ func testAllBatches(nodes []*node, cfg config) []*node {
 		batches = append(batches, nodes[i:end])
 	}
 
+	portSlots := make(chan int, portSlotCount)
+	for i := 0; i < portSlotCount; i++ {
+		portSlots <- i
+	}
+
 	var working []*node
 	var mu sync.Mutex
 	var tested atomic.Int64
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 3)
+	sem := make(chan struct{}, batchConcurrency)
 
-	for idx, batch := range batches {
+	for _, batch := range batches {
 		wg.Add(1)
-		go func(batchIdx int, items []*node) {
+		go func(items []*node) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			portStart := baseListenPort + batchIdx*100
+			slot := <-portSlots
+			defer func() { portSlots <- slot }()
+
+			portStart := baseListenPort + slot*portStride
 			passed := runBatch(items, portStart, cfg)
 			done := tested.Add(int64(len(items)))
 			fmt.Printf("Progress: %d/%d tested | batch passed: %d\n", done, len(nodes), len(passed))
@@ -1045,7 +1071,7 @@ func testAllBatches(nodes []*node, cfg config) []*node {
 				working = append(working, passed...)
 				mu.Unlock()
 			}
-		}(idx, batch)
+		}(batch)
 	}
 	wg.Wait()
 	return working
@@ -1056,21 +1082,21 @@ func runBatch(items []*node, portStart int, cfg config) []*node {
 	if started {
 		return passed
 	}
-	// If one invalid URI prevented the whole batch from starting, retry nodes individually.
 	if len(items) == 1 {
 		return nil
 	}
-	var recovered []*node
-	for i, item := range items {
-		p, ok := runSingBoxGroup([]*node{item}, portStart+i, cfg)
-		if ok && len(p) > 0 {
-			recovered = append(recovered, p...)
-		}
-	}
-	return recovered
+	// Binary-split to isolate any malformed config in a few steps instead of 1-by-1.
+	mid := len(items) / 2
+	left := runBatch(items[:mid], portStart, cfg)
+	right := runBatch(items[mid:], portStart+mid, cfg)
+	return append(left, right...)
 }
 
 func runSingBoxGroup(items []*node, portStart int, cfg config) ([]*node, bool) {
+	if len(items) == 0 {
+		return nil, true
+	}
+
 	inbounds := make([]map[string]any, 0, len(items))
 	outbounds := make([]map[string]any, 0, len(items)+1)
 	rules := make([]map[string]any, 0, len(items))
@@ -1142,23 +1168,32 @@ func runSingBoxGroup(items []*node, portStart int, cfg config) ([]*node, bool) {
 		<-doneCh
 	}()
 
-	// Wait until local mixed listener opens or sing-box exits prematurely.
+	// Wait until both first and last local mixed listeners open or sing-box exits prematurely.
 	firstAddr := fmt.Sprintf("127.0.0.1:%d", portStart)
+	lastAddr := fmt.Sprintf("127.0.0.1:%d", portStart+len(items)-1)
 	ready := false
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
 		case <-doneCh:
 			return nil, false
 		default:
 		}
-		c, err := net.DialTimeout("tcp", firstAddr, 100*time.Millisecond)
-		if err == nil {
-			c.Close()
-			ready = true
-			break
+		c1, err1 := net.DialTimeout("tcp", firstAddr, 100*time.Millisecond)
+		if err1 == nil {
+			c1.Close()
+			if firstAddr == lastAddr {
+				ready = true
+				break
+			}
+			c2, err2 := net.DialTimeout("tcp", lastAddr, 100*time.Millisecond)
+			if err2 == nil {
+				c2.Close()
+				ready = true
+				break
+			}
 		}
-		time.Sleep(80 * time.Millisecond)
+		time.Sleep(60 * time.Millisecond)
 	}
 	if !ready {
 		return nil, false
@@ -1220,33 +1255,94 @@ func checkHTTP204(localPort int, testURL string) (int64, bool) {
 }
 
 func resolveCountries(nodes []*node, ipinfoToken string) {
-	client := &http.Client{Timeout: 5 * time.Second}
-	var mu sync.Mutex
-	cache := make(map[string]string)
-
+	uniqueHosts := make(map[string]string)
+	var hosts []string
 	for _, n := range nodes {
-		ip := resolveIP(n.host)
+		if _, exists := uniqueHosts[n.host]; !exists {
+			uniqueHosts[n.host] = ""
+			hosts = append(hosts, n.host)
+		}
+	}
+
+	var hostMu sync.Mutex
+	var hostWG sync.WaitGroup
+	hostSem := make(chan struct{}, 25)
+	for _, h := range hosts {
+		hostWG.Add(1)
+		go func(host string) {
+			defer hostWG.Done()
+			hostSem <- struct{}{}
+			defer func() { <-hostSem }()
+			ip := resolveIP(host)
+			hostMu.Lock()
+			uniqueHosts[host] = ip
+			hostMu.Unlock()
+		}(h)
+	}
+	hostWG.Wait()
+
+	byIP := make(map[string][]*node)
+	var ips []string
+	for _, n := range nodes {
+		ip := uniqueHosts[n.host]
 		if ip == "" {
 			n.country = "UN"
 			continue
 		}
-		mu.Lock()
-		cc, found := cache[ip]
-		mu.Unlock()
-		if !found {
-			cc = lookupCountry(client, ip, ipinfoToken)
-			if cc == "" {
-				cc = "UN"
-			}
-			mu.Lock()
-			cache[ip] = cc
-			mu.Unlock()
-			// Gentle pause only when falling back to rate-limited free ip-api.com.
-			if ipinfoToken == "" {
-				time.Sleep(1400 * time.Millisecond)
-			}
+		if _, exists := byIP[ip]; !exists {
+			ips = append(ips, ip)
 		}
-		n.country = cc
+		byIP[ip] = append(byIP[ip], n)
+	}
+
+	client := &http.Client{Timeout: 8 * time.Second}
+	results := make(map[string]string, len(ips))
+	var pendingBatch []string
+
+	if ipinfoToken != "" {
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 20)
+		for _, ip := range ips {
+			wg.Add(1)
+			go func(addr string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				cc := lookupIPInfo(client, addr, ipinfoToken)
+				mu.Lock()
+				if cc != "" {
+					results[addr] = cc
+				} else {
+					pendingBatch = append(pendingBatch, addr)
+				}
+				mu.Unlock()
+			}(ip)
+		}
+		wg.Wait()
+	} else {
+		pendingBatch = ips
+	}
+
+	// Fallback or no-token path: 100 IPs per request via ip-api.com batch endpoint.
+	for i := 0; i < len(pendingBatch); i += 100 {
+		end := i + 100
+		if end > len(pendingBatch) {
+			end = len(pendingBatch)
+		}
+		for ip, cc := range lookupIPAPIBatch(client, pendingBatch[i:end]) {
+			results[ip] = cc
+		}
+	}
+
+	for ip, group := range byIP {
+		cc := results[ip]
+		if cc == "" {
+			cc = "UN"
+		}
+		for _, n := range group {
+			n.country = cc
+		}
 	}
 }
 
@@ -1266,41 +1362,57 @@ func resolveIP(host string) string {
 	return ips[0].String()
 }
 
-func lookupCountry(client *http.Client, ip, ipinfoToken string) string {
-	if ipinfoToken != "" {
-		endpoint := fmt.Sprintf("https://api.ipinfo.io/lite/%s?token=%s", url.PathEscape(ip), url.QueryEscape(ipinfoToken))
-		resp, err := client.Get(endpoint)
-		if err == nil {
-			defer resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				var res struct {
-					CountryCode string `json:"country_code"`
-				}
-				if json.NewDecoder(resp.Body).Decode(&res) == nil && len(res.CountryCode) == 2 {
-					return strings.ToUpper(res.CountryCode)
-				}
-			}
-		}
-	}
-
-	// Fallback if IPINFO_TOKEN is not configured or unavailable.
-	fallbackURL := fmt.Sprintf("http://ip-api.com/json/%s?fields=status,countryCode", url.PathEscape(ip))
-	resp, err := client.Get(fallbackURL)
+func lookupIPInfo(client *http.Client, ip, ipinfoToken string) string {
+	endpoint := fmt.Sprintf("https://api.ipinfo.io/lite/%s?token=%s", url.PathEscape(ip), url.QueryEscape(ipinfoToken))
+	resp, err := client.Get(endpoint)
 	if err != nil {
-		return "UN"
+		return ""
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "UN"
+		return ""
 	}
 	var res struct {
-		Status      string `json:"status"`
-		CountryCode string `json:"countryCode"`
+		CountryCode string `json:"country_code"`
 	}
-	if json.NewDecoder(resp.Body).Decode(&res) == nil && res.Status == "success" && len(res.CountryCode) == 2 {
+	if json.NewDecoder(resp.Body).Decode(&res) == nil && len(res.CountryCode) == 2 {
 		return strings.ToUpper(res.CountryCode)
 	}
-	return "UN"
+	return ""
+}
+
+func lookupIPAPIBatch(client *http.Client, ips []string) map[string]string {
+	out := make(map[string]string, len(ips))
+	payload, err := json.Marshal(ips)
+	if err != nil {
+		return out
+	}
+	resp, err := client.Post(
+		"http://ip-api.com/batch?fields=status,query,countryCode",
+		"application/json",
+		strings.NewReader(string(payload)),
+	)
+	if err != nil {
+		return out
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return out
+	}
+	var rows []struct {
+		Status      string `json:"status"`
+		Query       string `json:"query"`
+		CountryCode string `json:"countryCode"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&rows) != nil {
+		return out
+	}
+	for _, r := range rows {
+		if r.Status == "success" && len(r.CountryCode) == 2 {
+			out[r.Query] = strings.ToUpper(r.CountryCode)
+		}
+	}
+	return out
 }
 
 func writeOutputs(nodes []*node) error {
