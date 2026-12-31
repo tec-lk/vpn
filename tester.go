@@ -36,27 +36,6 @@ const (
 	portSlotCount    = 40 // keeps local ports within 15000..22949
 )
 
-var validSSMethods = map[string]bool{
-	"2022-blake3-aes-128-gcm":       true,
-	"2022-blake3-aes-256-gcm":       true,
-	"2022-blake3-chacha20-poly1305": true,
-	"none":                          true,
-	"aes-128-gcm":                   true,
-	"aes-192-gcm":                   true,
-	"aes-256-gcm":                   true,
-	"chacha20-ietf-poly1305":        true,
-	"xchacha20-ietf-poly1305":       true,
-	"aes-128-ctr":                   true,
-	"aes-192-ctr":                   true,
-	"aes-256-ctr":                   true,
-	"aes-128-cfb":                   true,
-	"aes-192-cfb":                   true,
-	"aes-256-cfb":                   true,
-	"rc4-md5":                       true,
-	"chacha20-ietf":                 true,
-	"xchacha20":                     true,
-}
-
 var validVMessSecurity = map[string]bool{
 	"auto":              true,
 	"none":              true,
@@ -120,11 +99,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed to load sources from %s: %v\n", cfg.sourcesFile, err)
 		os.Exit(1)
 	}
-	fmt.Printf("Loaded %d source feeds | SNI=%s | allowInsecure=%v | requireTLS=%v | maxTest=%d\n",
+	fmt.Printf("Loaded %d source feeds | protocols=VLESS,VMess,Trojan | SNI=%s | allowInsecure=%v | requireTLS=%v | maxTest=%d\n",
 		len(sources), cfg.targetSNI, cfg.allowInsecure, cfg.requireTLS, cfg.maxTest)
 
 	rawURIs := fetchAllSources(sources)
-	fmt.Printf("Fetched %d raw URI lines\n", len(rawURIs))
+	fmt.Printf("Fetched %d raw URI lines (vless/vmess/trojan only)\n", len(rawURIs))
 
 	nodes := parseAndDedup(rawURIs, cfg)
 	fmt.Printf("Parsed %d unique valid configs\n", len(nodes))
@@ -201,25 +180,6 @@ func sanitizeFP(fp string) string {
 
 func isValidHost(host string) bool {
 	return host != "" && !strings.ContainsAny(host, " \t\r\n")
-}
-
-func validSS2022Password(method, pass string) bool {
-	var reqLen int
-	switch method {
-	case "2022-blake3-aes-128-gcm":
-		reqLen = 16
-	case "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305":
-		reqLen = 32
-	default:
-		return true
-	}
-	for _, part := range strings.Split(pass, ":") {
-		b, err := base64.StdEncoding.DecodeString(part)
-		if err != nil || len(b) != reqLen {
-			return false
-		}
-	}
-	return true
 }
 
 func lastLine(s, fallback string) string {
@@ -335,11 +295,7 @@ func scanLines(text string) []string {
 func isSupportedScheme(s string) bool {
 	return strings.HasPrefix(s, "vless://") ||
 		strings.HasPrefix(s, "vmess://") ||
-		strings.HasPrefix(s, "trojan://") ||
-		strings.HasPrefix(s, "ss://") ||
-		strings.HasPrefix(s, "hysteria2://") ||
-		strings.HasPrefix(s, "hy2://") ||
-		strings.HasPrefix(s, "tuic://")
+		strings.HasPrefix(s, "trojan://")
 }
 
 func decodeBase64Flexible(s string) ([]byte, error) {
@@ -384,12 +340,6 @@ func parseNode(raw string, cfg config) *node {
 		return parseVMess(raw, cfg)
 	case strings.HasPrefix(raw, "trojan://"):
 		return parseTrojan(raw, cfg)
-	case strings.HasPrefix(raw, "ss://"):
-		return parseSS(raw)
-	case strings.HasPrefix(raw, "hysteria2://"), strings.HasPrefix(raw, "hy2://"):
-		return parseHysteria2(raw, cfg)
-	case strings.HasPrefix(raw, "tuic://"):
-		return parseTUIC(raw, cfg)
 	default:
 		return nil
 	}
@@ -582,6 +532,7 @@ func parseVLESS(raw string, cfg config) *node {
 		host:     host,
 		port:     port,
 		isTLS:    isTLS,
+		isUDP:    netType == "quic",
 		dedupKey: dedupKey,
 		outbound: ob,
 		rewriteURI: func(label string) string {
@@ -674,6 +625,7 @@ func parseVMess(raw string, cfg config) *node {
 		host:     host,
 		port:     port,
 		isTLS:    isTLS,
+		isUDP:    netType == "quic",
 		dedupKey: dedupKey,
 		outbound: ob,
 		rewriteURI: func(label string) string {
@@ -763,243 +715,7 @@ func parseTrojan(raw string, cfg config) *node {
 		host:     host,
 		port:     port,
 		isTLS:    isTLS,
-		dedupKey: dedupKey,
-		outbound: ob,
-		rewriteURI: func(label string) string {
-			c := copied
-			c.Fragment = label
-			return c.String()
-		},
-	}
-}
-
-func parseSS(raw string) *node {
-	rest := strings.TrimPrefix(raw, "ss://")
-	if idx := strings.Index(rest, "#"); idx != -1 {
-		rest = rest[:idx]
-	}
-	if idx := strings.Index(rest, "?"); idx != -1 {
-		if strings.Contains(rest[idx+1:], "plugin=") {
-			return nil
-		}
-		rest = rest[:idx]
-	}
-
-	var method, pass, host string
-	var port int
-
-	if at := strings.LastIndex(rest, "@"); at != -1 {
-		userPart := rest[:at]
-		hostPort := rest[at+1:]
-		h, pStr, err := net.SplitHostPort(hostPort)
-		if err != nil {
-			return nil
-		}
-		p, ok := parsePort(pStr)
-		if !ok {
-			return nil
-		}
-		host, port = h, p
-
-		creds := userPart
-		if !strings.Contains(creds, ":") {
-			dec, err := decodeBase64Flexible(userPart)
-			if err != nil {
-				return nil
-			}
-			creds = string(dec)
-		}
-		colon := strings.Index(creds, ":")
-		if colon == -1 {
-			return nil
-		}
-		method, pass = creds[:colon], creds[colon+1:]
-	} else {
-		dec, err := decodeBase64Flexible(rest)
-		if err != nil {
-			return nil
-		}
-		decoded := string(dec)
-		at := strings.LastIndex(decoded, "@")
-		if at == -1 {
-			return nil
-		}
-		creds := decoded[:at]
-		h, pStr, err := net.SplitHostPort(decoded[at+1:])
-		if err != nil {
-			return nil
-		}
-		p, ok := parsePort(pStr)
-		if !ok {
-			return nil
-		}
-		colon := strings.Index(creds, ":")
-		if colon == -1 {
-			return nil
-		}
-		method, pass, host, port = creds[:colon], creds[colon+1:], h, p
-	}
-
-	method = strings.ToLower(strings.TrimSpace(method))
-	if !isValidHost(host) || pass == "" || !validSSMethods[method] || !validSS2022Password(method, pass) {
-		return nil
-	}
-
-	userB64 := base64.RawURLEncoding.EncodeToString([]byte(method + ":" + pass))
-	hostPort := net.JoinHostPort(host, strconv.Itoa(port))
-	dedupKey := fmt.Sprintf("ss|%s|%d|%s|%s", strings.ToLower(host), port, method, pass)
-	return &node{
-		proto:    "ss",
-		host:     host,
-		port:     port,
-		isTLS:    false,
-		dedupKey: dedupKey,
-		outbound: map[string]any{
-			"type":        "shadowsocks",
-			"server":      host,
-			"server_port": port,
-			"method":      method,
-			"password":    pass,
-		},
-		rewriteURI: func(label string) string {
-			return fmt.Sprintf("ss://%s@%s#%s", userB64, hostPort, url.PathEscape(label))
-		},
-	}
-}
-
-func parseHysteria2(raw string, cfg config) *node {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return nil
-	}
-	host := u.Hostname()
-	port, ok := parsePort(u.Port())
-	if !isValidHost(host) || !ok {
-		return nil
-	}
-	pass := u.User.String()
-	q := u.Query()
-
-	sni := q.Get("sni")
-	if cfg.targetSNI != "" {
-		sni = cfg.targetSNI
-		q.Set("sni", cfg.targetSNI)
-	}
-	if cfg.allowInsecure {
-		q.Set("insecure", "1")
-	}
-
-	tlsObj := map[string]any{
-		"enabled":  true,
-		"insecure": cfg.allowInsecure,
-	}
-	if sni != "" {
-		tlsObj["server_name"] = sni
-	}
-	if alpn := splitALPN(q.Get("alpn")); len(alpn) > 0 {
-		tlsObj["alpn"] = alpn
-	}
-
-	ob := map[string]any{
-		"type":        "hysteria2",
-		"server":      host,
-		"server_port": port,
-		"password":    pass,
-		"tls":         tlsObj,
-	}
-	if obfsType := strings.ToLower(q.Get("obfs")); obfsType == "salamander" || obfsType == "gecko" {
-		obfsPass := q.Get("obfs-password")
-		if obfsPass == "" {
-			return nil
-		}
-		ob["obfs"] = map[string]any{
-			"type":     obfsType,
-			"password": obfsPass,
-		}
-	}
-
-	u.RawQuery = q.Encode()
-	copied := *u
-	dedupKey := fmt.Sprintf("hy2|%s|%d|%s", strings.ToLower(host), port, pass)
-	return &node{
-		proto:    "hy2",
-		host:     host,
-		port:     port,
-		isTLS:    true,
-		isUDP:    true,
-		dedupKey: dedupKey,
-		outbound: ob,
-		rewriteURI: func(label string) string {
-			c := copied
-			c.Fragment = label
-			return c.String()
-		},
-	}
-}
-
-func parseTUIC(raw string, cfg config) *node {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return nil
-	}
-	uuid := u.User.Username()
-	pass, _ := u.User.Password()
-	host := u.Hostname()
-	port, ok := parsePort(u.Port())
-	if uuid == "" || !isValidHost(host) || !ok {
-		return nil
-	}
-	q := u.Query()
-
-	sni := q.Get("sni")
-	if cfg.targetSNI != "" {
-		sni = cfg.targetSNI
-		q.Set("sni", cfg.targetSNI)
-	}
-	if cfg.allowInsecure {
-		q.Set("allow_insecure", "1")
-	}
-
-	tlsObj := map[string]any{
-		"enabled":  true,
-		"insecure": cfg.allowInsecure,
-	}
-	if sni != "" {
-		tlsObj["server_name"] = sni
-	}
-	if alpn := splitALPN(q.Get("alpn")); len(alpn) > 0 {
-		tlsObj["alpn"] = alpn
-	}
-
-	cc := strings.ToLower(q.Get("congestion_control"))
-	if cc != "cubic" && cc != "new_reno" && cc != "bbr" {
-		cc = "bbr"
-	}
-	udpMode := strings.ToLower(q.Get("udp_relay_mode"))
-	if udpMode != "native" && udpMode != "quic" {
-		udpMode = "native"
-	}
-
-	ob := map[string]any{
-		"type":               "tuic",
-		"server":             host,
-		"server_port":        port,
-		"uuid":               uuid,
-		"password":           pass,
-		"congestion_control": cc,
-		"udp_relay_mode":     udpMode,
-		"tls":                tlsObj,
-	}
-
-	u.RawQuery = q.Encode()
-	copied := *u
-	dedupKey := fmt.Sprintf("tuic|%s|%d|%s", strings.ToLower(host), port, uuid)
-	return &node{
-		proto:    "tuic",
-		host:     host,
-		port:     port,
-		isTLS:    true,
-		isUDP:    true,
+		isUDP:    netType == "quic",
 		dedupKey: dedupKey,
 		outbound: ob,
 		rewriteURI: func(label string) string {
