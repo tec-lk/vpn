@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -62,6 +63,19 @@ var validVMessSecurity = map[string]bool{
 	"zero":              true,
 	"aes-128-gcm":       true,
 	"chacha20-poly1305": true,
+}
+
+var validUTLSFingerprints = map[string]bool{
+	"chrome":     true,
+	"firefox":    true,
+	"safari":     true,
+	"ios":        true,
+	"android":    true,
+	"edge":       true,
+	"360":        true,
+	"qq":         true,
+	"random":     true,
+	"randomized": true,
 }
 
 type node struct {
@@ -132,6 +146,7 @@ func main() {
 	fmt.Printf("Working configs passing HTTP 204 test: %d\n", len(working))
 
 	if len(working) > 0 {
+		fmt.Printf("Resolving countries for %d working configs...\n", len(working))
 		resolveCountries(working, cfg.ipinfoToken)
 		sort.Slice(working, func(i, j int) bool {
 			return working[i].latencyMS < working[j].latencyMS
@@ -174,6 +189,52 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+func sanitizeFP(fp string) string {
+	fp = strings.ToLower(strings.TrimSpace(fp))
+	if validUTLSFingerprints[fp] {
+		return fp
+	}
+	return ""
+}
+
+func isValidHost(host string) bool {
+	return host != "" && !strings.ContainsAny(host, " \t\r\n")
+}
+
+func validSS2022Password(method, pass string) bool {
+	var reqLen int
+	switch method {
+	case "2022-blake3-aes-128-gcm":
+		reqLen = 16
+	case "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305":
+		reqLen = 32
+	default:
+		return true
+	}
+	for _, part := range strings.Split(pass, ":") {
+		b, err := base64.StdEncoding.DecodeString(part)
+		if err != nil || len(b) != reqLen {
+			return false
+		}
+	}
+	return true
+}
+
+func lastLine(s, fallback string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return fallback
+	}
+	lines := strings.Split(s, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line != "" {
+			return line
+		}
+	}
+	return fallback
 }
 
 func loadSources(path string) ([]string, error) {
@@ -300,7 +361,7 @@ func parseAndDedup(lines []string, cfg config) []*node {
 	var out []*node
 	for _, line := range lines {
 		n := parseNode(line, cfg)
-		if n == nil {
+		if n == nil || !isValidHost(n.host) {
 			continue
 		}
 		if cfg.requireTLS && !n.isTLS {
@@ -422,7 +483,7 @@ func parseVLESS(raw string, cfg config) *node {
 	uuid := u.User.Username()
 	host := u.Hostname()
 	port, ok := parsePort(u.Port())
-	if uuid == "" || host == "" || !ok {
+	if uuid == "" || !isValidHost(host) || !ok {
 		return nil
 	}
 
@@ -462,7 +523,7 @@ func parseVLESS(raw string, cfg config) *node {
 	}
 
 	isTLS := false
-	fp := q.Get("fp")
+	fp := sanitizeFP(q.Get("fp"))
 	switch sec {
 	case "tls":
 		isTLS = true
@@ -548,13 +609,17 @@ func parseVMess(raw string, cfg config) *node {
 	host := mapStr(m, "add")
 	port := mapInt(m, "port")
 	uuid := mapStr(m, "id")
-	if host == "" || port < 1 || port > 65535 || uuid == "" {
+	if !isValidHost(host) || port < 1 || port > 65535 || uuid == "" {
 		return nil
 	}
 
 	scy := strings.ToLower(mapStr(m, "scy"))
 	if !validVMessSecurity[scy] {
 		scy = "auto"
+	}
+	aid := mapInt(m, "aid")
+	if aid < 0 {
+		aid = 0
 	}
 	netType := strings.ToLower(mapStr(m, "net"))
 	path := mapStr(m, "path")
@@ -570,7 +635,7 @@ func parseVMess(raw string, cfg config) *node {
 		"server_port": port,
 		"uuid":        uuid,
 		"security":    scy,
-		"alter_id":    mapInt(m, "aid"),
+		"alter_id":    aid,
 	}
 	if transport != nil {
 		ob["transport"] = transport
@@ -593,7 +658,7 @@ func parseVMess(raw string, cfg config) *node {
 		if alpn := splitALPN(mapStr(m, "alpn")); len(alpn) > 0 {
 			tlsObj["alpn"] = alpn
 		}
-		if fp := mapStr(m, "fp"); fp != "" {
+		if fp := sanitizeFP(mapStr(m, "fp")); fp != "" {
 			tlsObj["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
 		}
 		ob["tls"] = tlsObj
@@ -634,7 +699,7 @@ func parseTrojan(raw string, cfg config) *node {
 	pass := u.User.String()
 	host := u.Hostname()
 	port, ok := parsePort(u.Port())
-	if pass == "" || host == "" || !ok {
+	if pass == "" || !isValidHost(host) || !ok {
 		return nil
 	}
 
@@ -684,7 +749,7 @@ func parseTrojan(raw string, cfg config) *node {
 		if alpn := splitALPN(q.Get("alpn")); len(alpn) > 0 {
 			tlsObj["alpn"] = alpn
 		}
-		if fp := q.Get("fp"); fp != "" {
+		if fp := sanitizeFP(q.Get("fp")); fp != "" {
 			tlsObj["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
 		}
 		ob["tls"] = tlsObj
@@ -776,7 +841,7 @@ func parseSS(raw string) *node {
 	}
 
 	method = strings.ToLower(strings.TrimSpace(method))
-	if host == "" || pass == "" || !validSSMethods[method] {
+	if !isValidHost(host) || pass == "" || !validSSMethods[method] || !validSS2022Password(method, pass) {
 		return nil
 	}
 
@@ -809,7 +874,7 @@ func parseHysteria2(raw string, cfg config) *node {
 	}
 	host := u.Hostname()
 	port, ok := parsePort(u.Port())
-	if host == "" || !ok {
+	if !isValidHost(host) || !ok {
 		return nil
 	}
 	pass := u.User.String()
@@ -843,9 +908,13 @@ func parseHysteria2(raw string, cfg config) *node {
 		"tls":         tlsObj,
 	}
 	if obfsType := strings.ToLower(q.Get("obfs")); obfsType == "salamander" || obfsType == "gecko" {
+		obfsPass := q.Get("obfs-password")
+		if obfsPass == "" {
+			return nil
+		}
 		ob["obfs"] = map[string]any{
 			"type":     obfsType,
-			"password": q.Get("obfs-password"),
+			"password": obfsPass,
 		}
 	}
 
@@ -877,7 +946,7 @@ func parseTUIC(raw string, cfg config) *node {
 	pass, _ := u.User.Password()
 	host := u.Hostname()
 	port, ok := parsePort(u.Port())
-	if uuid == "" || host == "" || !ok {
+	if uuid == "" || !isValidHost(host) || !ok {
 		return nil
 	}
 	q := u.Query()
@@ -1051,9 +1120,9 @@ func testAllBatches(nodes []*node, cfg config) []*node {
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, batchConcurrency)
 
-	for _, batch := range batches {
+	for idx, batch := range batches {
 		wg.Add(1)
-		go func(items []*node) {
+		go func(bIdx int, items []*node) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
@@ -1062,7 +1131,7 @@ func testAllBatches(nodes []*node, cfg config) []*node {
 			defer func() { portSlots <- slot }()
 
 			portStart := baseListenPort + slot*portStride
-			passed := runBatch(items, portStart, cfg)
+			passed := runBatch(bIdx, len(batches), items, portStart, cfg)
 			done := tested.Add(int64(len(items)))
 			fmt.Printf("Progress: %d/%d tested | batch passed: %d\n", done, len(nodes), len(passed))
 
@@ -1071,32 +1140,81 @@ func testAllBatches(nodes []*node, cfg config) []*node {
 				working = append(working, passed...)
 				mu.Unlock()
 			}
-		}(batch)
+		}(idx, batch)
 	}
 	wg.Wait()
 	return working
 }
 
-func runBatch(items []*node, portStart int, cfg config) []*node {
-	passed, started := runSingBoxGroup(items, portStart, cfg)
+func runBatch(batchIdx, totalBatches int, items []*node, portStart int, cfg config) []*node {
+	valid, dropped := filterValidConfigs(items, portStart, cfg.singBoxBin)
+	if dropped > 0 {
+		fmt.Printf("  [batch %d/%d] dropped %d invalid config(s) via sing-box check\n", batchIdx+1, totalBatches, dropped)
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	return execValidatedGroup(batchIdx, totalBatches, valid, portStart, cfg, 0)
+}
+
+func execValidatedGroup(batchIdx, totalBatches int, items []*node, portStart int, cfg config, depth int) []*node {
+	if len(items) == 0 {
+		return nil
+	}
+	passed, started, errMsg := runSingBoxGroup(items, portStart, cfg)
 	if started {
 		return passed
 	}
-	if len(items) == 1 {
+	fmt.Printf("  [batch %d/%d] runtime start failed (%d nodes): %s\n", batchIdx+1, totalBatches, len(items), errMsg)
+	// Avoid slow recursive cascades: split at most twice (150 -> 75 -> 37).
+	if len(items) <= 25 || depth >= 2 {
 		return nil
 	}
-	// Binary-split to isolate any malformed config in a few steps instead of 1-by-1.
 	mid := len(items) / 2
-	left := runBatch(items[:mid], portStart, cfg)
-	right := runBatch(items[mid:], portStart+mid, cfg)
+	left := execValidatedGroup(batchIdx, totalBatches, items[:mid], portStart, cfg, depth+1)
+	right := execValidatedGroup(batchIdx, totalBatches, items[mid:], portStart+mid, cfg, depth+1)
 	return append(left, right...)
 }
 
-func runSingBoxGroup(items []*node, portStart int, cfg config) ([]*node, bool) {
+func filterValidConfigs(items []*node, portStart int, bin string) ([]*node, int) {
 	if len(items) == 0 {
-		return nil, true
+		return nil, 0
 	}
+	if ok, _ := singBoxCheck(items, portStart, bin); ok {
+		return items, 0
+	}
+	if len(items) == 1 {
+		return nil, 1
+	}
+	mid := len(items) / 2
+	left, ld := filterValidConfigs(items[:mid], portStart, bin)
+	right, rd := filterValidConfigs(items[mid:], portStart+mid, bin)
+	return append(left, right...), ld + rd
+}
 
+func singBoxCheck(items []*node, portStart int, bin string) (bool, string) {
+	rawJSON, err := buildSingBoxConfig(items, portStart)
+	if err != nil {
+		return false, err.Error()
+	}
+	tmpPath, err := writeTempConfig(rawJSON)
+	if err != nil {
+		return false, err.Error()
+	}
+	defer os.Remove(tmpPath)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "check", "-c", tmpPath)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return false, lastLine(stderr.String(), err.Error())
+	}
+	return true, ""
+}
+
+func buildSingBoxConfig(items []*node, portStart int) ([]byte, error) {
 	inbounds := make([]map[string]any, 0, len(items))
 	outbounds := make([]map[string]any, 0, len(items)+1)
 	rules := make([]map[string]any, 0, len(items))
@@ -1138,45 +1256,74 @@ func runSingBoxGroup(items []*node, portStart int, cfg config) ([]*node, bool) {
 			"final":                   "direct",
 		},
 	}
+	return json.Marshal(sbCfg)
+}
 
-	rawJSON, err := json.Marshal(sbCfg)
-	if err != nil {
-		return nil, false
-	}
+func writeTempConfig(rawJSON []byte) (string, error) {
 	tmp, err := os.CreateTemp("", "singbox-*.json")
 	if err != nil {
-		return nil, false
+		return "", err
 	}
 	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
 	if _, err := tmp.Write(rawJSON); err != nil {
 		tmp.Close()
-		return nil, false
+		os.Remove(tmpPath)
+		return "", err
 	}
-	tmp.Close()
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return "", err
+	}
+	return tmpPath, nil
+}
+
+func runSingBoxGroup(items []*node, portStart int, cfg config) ([]*node, bool, string) {
+	if len(items) == 0 {
+		return nil, true, ""
+	}
+	rawJSON, err := buildSingBoxConfig(items, portStart)
+	if err != nil {
+		return nil, false, err.Error()
+	}
+	tmpPath, err := writeTempConfig(rawJSON)
+	if err != nil {
+		return nil, false, err.Error()
+	}
+	defer os.Remove(tmpPath)
 
 	cmd := exec.Command(cfg.singBoxBin, "run", "-c", tmpPath)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		return nil, false
+		return nil, false, err.Error()
 	}
-	doneCh := make(chan error, 1)
-	go func() { doneCh <- cmd.Wait() }()
+
+	// Closing `exited` allows safe non-blocking checks in both the readiness loop and defer.
+	exited := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = cmd.Wait()
+		close(exited)
+	}()
 	defer func() {
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
-		<-doneCh
+		<-exited
 	}()
 
-	// Wait until both first and last local mixed listeners open or sing-box exits prematurely.
 	firstAddr := fmt.Sprintf("127.0.0.1:%d", portStart)
 	lastAddr := fmt.Sprintf("127.0.0.1:%d", portStart+len(items)-1)
 	ready := false
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(6 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
-		case <-doneCh:
-			return nil, false
+		case <-exited:
+			fallback := "process exited early"
+			if waitErr != nil {
+				fallback = waitErr.Error()
+			}
+			return nil, false, lastLine(stderr.String(), fallback)
 		default:
 		}
 		c1, err1 := net.DialTimeout("tcp", firstAddr, 100*time.Millisecond)
@@ -1196,7 +1343,7 @@ func runSingBoxGroup(items []*node, portStart int, cfg config) ([]*node, bool) {
 		time.Sleep(60 * time.Millisecond)
 	}
 	if !ready {
-		return nil, false
+		return nil, false, "timed out waiting for local listener ports"
 	}
 
 	var passed []*node
@@ -1217,7 +1364,7 @@ func runSingBoxGroup(items []*node, portStart int, cfg config) ([]*node, bool) {
 		}(i, item)
 	}
 	wg.Wait()
-	return passed, true
+	return passed, true, ""
 }
 
 func checkHTTP204(localPort int, testURL string) (int64, bool) {
@@ -1350,16 +1497,18 @@ func resolveIP(host string) string {
 	if parsed := net.ParseIP(host); parsed != nil {
 		return parsed.String()
 	}
-	ips, err := net.LookupIP(host)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil || len(ips) == 0 {
 		return ""
 	}
 	for _, ip := range ips {
-		if ip4 := ip.To4(); ip4 != nil {
+		if ip4 := ip.IP.To4(); ip4 != nil {
 			return ip4.String()
 		}
 	}
-	return ips[0].String()
+	return ips[0].IP.String()
 }
 
 func lookupIPInfo(client *http.Client, ip, ipinfoToken string) string {
