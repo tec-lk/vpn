@@ -24,16 +24,23 @@ import (
 const (
 	defaultTargetSNI = "youtube.com"
 	defaultTestURL   = "http://cp.cloudflare.com/generate_204"
+	defaultYTTestURL = "https://www.youtube.com/generate_204"
+	defaultPrevFile  = "working.txt"
 	defaultMaxTest   = 0 // 0 = test ALL matching servers (no cap)
 	defaultBatchSize = 250
 	batchConcurrency = 5
+	retryBatchSize   = 50
+	retryConcurrency = 2
 	fetchTimeout     = 10 * time.Second
 	tcpTimeout       = 1000 * time.Millisecond
-	proxyTimeout     = 5 * time.Second
+	defaultProxySec  = 5
+	defaultRetrySec  = 8
+	defaultYTSec     = 6
 	maxFeedBytes     = 15 << 20 // 15 MiB per feed
 	baseListenPort   = 15000
 	portStride       = defaultBatchSize + 50
 	portSlotCount    = 40 // keeps local ports within 15000..26949
+	ytUserAgent      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
 var validVMessSecurity = map[string]bool{
@@ -59,9 +66,11 @@ var validUTLSFingerprints = map[string]bool{
 
 type node struct {
 	proto      string
+	netType    string
 	host       string
 	port       int
 	isUDP      bool
+	fromPrev   bool
 	dedupKey   string
 	outbound   map[string]any
 	rewriteURI func(label string) string
@@ -69,6 +78,7 @@ type node struct {
 }
 
 type failStats struct {
+	passedBase   atomic.Int64
 	tlsErr       atomic.Int64
 	timeoutErr   atomic.Int64
 	eofResetErr  atomic.Int64
@@ -93,26 +103,55 @@ func (s *failStats) recordErr(err error) {
 type config struct {
 	singBoxBin    string
 	sourcesFile   string
+	prevFile      string
 	targetSNI     string
 	testTargetSNI bool
 	allowInsecure bool
 	wsOnly        bool
+	allowTrojan   bool
+	retryTrojan   bool
 	testURL       string
+	checkYouTube  bool
+	ytTestURL     string
 	maxTest       int
+	proxyTimeout  time.Duration
+	retryTimeout  time.Duration
+	ytTimeout     time.Duration
 	ipinfoToken   string
 }
 
 func main() {
 	startTime := time.Now()
+	proxySec := envInt("PROXY_TIMEOUT_SEC", defaultProxySec)
+	if proxySec <= 0 {
+		proxySec = defaultProxySec
+	}
+	retrySec := envInt("RETRY_TIMEOUT_SEC", defaultRetrySec)
+	if retrySec <= 0 {
+		retrySec = defaultRetrySec
+	}
+	ytSec := envInt("YT_TIMEOUT_SEC", defaultYTSec)
+	if ytSec <= 0 {
+		ytSec = defaultYTSec
+	}
+
 	cfg := config{
 		singBoxBin:    envStr("SINGBOX_BIN", "sing-box"),
 		sourcesFile:   envStr("SOURCES_FILE", "sources.txt"),
+		prevFile:      envStr("PREV_FILE", defaultPrevFile),
 		targetSNI:     envStr("TARGET_SNI", defaultTargetSNI),
 		testTargetSNI: envBool("TEST_TARGET_SNI", true),
 		allowInsecure: envBool("ALLOW_INSECURE", true),
 		wsOnly:        envBool("WS_ONLY", false),
+		allowTrojan:   envBool("ALLOW_TROJAN", true),
+		retryTrojan:   envBool("RETRY_TROJAN", false),
 		testURL:       envStr("TEST_URL", defaultTestURL),
+		checkYouTube:  envBool("CHECK_YOUTUBE", true),
+		ytTestURL:     envStr("YT_TEST_URL", defaultYTTestURL),
 		maxTest:       envInt("MAX_TEST", defaultMaxTest),
+		proxyTimeout:  time.Duration(proxySec) * time.Second,
+		retryTimeout:  time.Duration(retrySec) * time.Second,
+		ytTimeout:     time.Duration(ytSec) * time.Second,
 		ipinfoToken:   strings.TrimSpace(os.Getenv("IPINFO_TOKEN")),
 	}
 
@@ -121,18 +160,23 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed to load sources from %s: %v\n", cfg.sourcesFile, err)
 		os.Exit(1)
 	}
-	fmt.Printf("Loaded %d feeds | filter=VLESS,VMess,Trojan + TLS (no Reality) | wsOnly=%v | outSNI=%s | testTargetSNI=%v | maxTest=%d (0=all)\n",
-		len(sources), cfg.wsOnly, cfg.targetSNI, cfg.testTargetSNI, cfg.maxTest)
+	fmt.Printf("Loaded %d feeds | prevFile=%s | wsOnly=%v | allowTrojan=%v | retryTrojan=%v | outSNI=%s | testTargetSNI=%v | checkYT=%v\n",
+		len(sources), cfg.prevFile, cfg.wsOnly, cfg.allowTrojan, cfg.retryTrojan, cfg.targetSNI, cfg.testTargetSNI, cfg.checkYouTube)
+
+	prevURIs := loadPrevURIs(cfg.prevFile)
+	fmt.Printf("Loaded %d old URI lines from %s\n", len(prevURIs), cfg.prevFile)
 
 	t := time.Now()
 	rawURIs := fetchAllSources(sources)
-	fmt.Printf("Fetched %d raw URI lines in %s\n", len(rawURIs), time.Since(t).Round(time.Millisecond))
+	fmt.Printf("Fetched %d new raw URI lines in %s\n", len(rawURIs), time.Since(t).Round(time.Millisecond))
 
 	t = time.Now()
-	nodes, counts := parseAndDedup(rawURIs, cfg)
-	fmt.Printf("Parsed %d unique TLS configs (vless=%d, vmess=%d, trojan=%d) in %s\n",
-		len(nodes), counts["vless"], counts["vmess"], counts["trojan"], time.Since(t).Round(time.Millisecond))
-	if len(nodes) == 0 {
+	prevNodes, newNodes, counts := parseAndDedup(prevURIs, rawURIs, cfg)
+	fmt.Printf("Parsed %d unique TLS configs (old=%d, new=%d | vless=%d, vmess=%d, trojan=%d, ws=%d) in %s\n",
+		len(prevNodes)+len(newNodes), len(prevNodes), len(newNodes),
+		counts["vless"], counts["vmess"], counts["trojan"], counts["ws"], time.Since(t).Round(time.Millisecond))
+
+	if len(prevNodes) == 0 && len(newNodes) == 0 {
 		if err := writeOutputs(nil); err != nil {
 			fmt.Fprintf(os.Stderr, "failed writing outputs: %v\n", err)
 			os.Exit(1)
@@ -140,14 +184,28 @@ func main() {
 		return
 	}
 
+	// Keep ALL old configs (bypassing TCP pre-filter and MAX_TEST cap) so slow working nodes aren't dropped early.
+	var newLimit int
 	if cfg.maxTest > 0 {
-		rand.Shuffle(len(nodes), func(i, j int) { nodes[i], nodes[j] = nodes[j], nodes[i] })
+		rand.Shuffle(len(newNodes), func(i, j int) { newNodes[i], newNodes[j] = newNodes[j], newNodes[i] })
+		newLimit = cfg.maxTest - len(prevNodes)
+		if newLimit < 0 {
+			newLimit = 0
+		}
 	}
 
-	t = time.Now()
-	candidates, uniqueEndpoints, aliveEndpoints := tcpPreFilter(nodes, cfg.maxTest)
-	fmt.Printf("TCP pre-filter: %d/%d unique endpoints alive -> %d candidates in %s\n",
-		aliveEndpoints, uniqueEndpoints, len(candidates), time.Since(t).Round(time.Millisecond))
+	var newCandidates []*node
+	if len(newNodes) > 0 && (cfg.maxTest <= 0 || newLimit > 0) {
+		t = time.Now()
+		var uniqueEndpoints, aliveEndpoints int
+		newCandidates, uniqueEndpoints, aliveEndpoints = tcpPreFilter(newNodes, newLimit)
+		fmt.Printf("TCP pre-filter (new only): %d/%d unique endpoints alive -> %d new candidates in %s\n",
+			aliveEndpoints, uniqueEndpoints, len(newCandidates), time.Since(t).Round(time.Millisecond))
+	}
+
+	candidates := make([]*node, 0, len(prevNodes)+len(newCandidates))
+	candidates = append(candidates, prevNodes...)
+	candidates = append(candidates, newCandidates...)
 
 	if len(candidates) == 0 {
 		if err := writeOutputs(nil); err != nil {
@@ -159,11 +217,76 @@ func main() {
 
 	t = time.Now()
 	stats := &failStats{}
-	working := testAllBatches(candidates, cfg, stats)
-	fmt.Printf("Working configs (strict HTTP 204): %d/%d in %s\n",
-		len(working), len(candidates), time.Since(t).Round(time.Millisecond))
-	fmt.Printf("Failure breakdown -> eof/reset=%d | timeout=%d | tls=%d | bad_status=%d | other=%d\n",
+	ytStats := &failStats{}
+	working := testAllBatches(candidates, cfg, defaultBatchSize, batchConcurrency, cfg.proxyTimeout, stats, ytStats)
+
+	passedMap := make(map[string]bool, len(working))
+	prevPassed := 0
+	newPassed := 0
+	for _, n := range working {
+		passedMap[n.dedupKey] = true
+		if n.fromPrev {
+			prevPassed++
+		} else {
+			newPassed++
+		}
+	}
+
+	var failedPrev []*node
+	droppedTrojanNoRetry := 0
+	for _, n := range prevNodes {
+		if !passedMap[n.dedupKey] {
+			if n.proto == "trojan" && !cfg.retryTrojan {
+				droppedTrojanNoRetry++
+				continue
+			}
+			failedPrev = append(failedPrev, n)
+		}
+	}
+
+	fmt.Printf("Pass 1 working: %d/%d (base204=%d | old kept=%d/%d, new passed=%d/%d) in %s\n",
+		len(working), len(candidates), stats.passedBase.Load(), prevPassed, len(prevNodes), newPassed, len(newCandidates),
+		time.Since(t).Round(time.Millisecond))
+	fmt.Printf("Pass 1 base204 failures -> eof/reset=%d | timeout=%d | tls=%d | bad_status=%d | other=%d\n",
 		stats.eofResetErr.Load(), stats.timeoutErr.Load(), stats.tlsErr.Load(), stats.badStatusErr.Load(), stats.otherErr.Load())
+	if cfg.checkYouTube {
+		fmt.Printf("Pass 1 youtube failures -> eof/reset=%d | timeout=%d | tls=%d | bad_status=%d | other=%d\n",
+			ytStats.eofResetErr.Load(), ytStats.timeoutErr.Load(), ytStats.tlsErr.Load(), ytStats.badStatusErr.Load(), ytStats.otherErr.Load())
+	}
+	if droppedTrojanNoRetry > 0 {
+		fmt.Printf("Dropped %d failed old trojan(s) immediately (RETRY_TROJAN=false)\n", droppedTrojanNoRetry)
+	}
+
+	// Second-chance retry for non-trojan (or all if RETRY_TROJAN=true) old configs that failed Pass 1.
+	prevRescued := 0
+	if len(failedPrev) > 0 {
+		t = time.Now()
+		fmt.Printf("Retrying %d failed old config(s) with %s timeout (batch=%d, conc=%d)...\n",
+			len(failedPrev), cfg.retryTimeout, retryBatchSize, retryConcurrency)
+		retryStats := &failStats{}
+		retryYTStats := &failStats{}
+		rescued := testAllBatches(failedPrev, cfg, retryBatchSize, retryConcurrency, cfg.retryTimeout, retryStats, retryYTStats)
+		prevRescued = len(rescued)
+		working = append(working, rescued...)
+		fmt.Printf("Retry result: rescued=%d/%d (base204=%d) in %s | base_fail(eof=%d, to=%d, tls=%d, st=%d, oth=%d) | yt_fail(eof=%d, to=%d, tls=%d, st=%d, oth=%d)\n",
+			prevRescued, len(failedPrev), retryStats.passedBase.Load(), time.Since(t).Round(time.Millisecond),
+			retryStats.eofResetErr.Load(), retryStats.timeoutErr.Load(), retryStats.tlsErr.Load(), retryStats.badStatusErr.Load(), retryStats.otherErr.Load(),
+			retryYTStats.eofResetErr.Load(), retryYTStats.timeoutErr.Load(), retryYTStats.tlsErr.Load(), retryYTStats.badStatusErr.Load(), retryYTStats.otherErr.Load())
+	}
+
+	prevKeptTotal := prevPassed + prevRescued
+	prevRemovedTotal := len(prevNodes) - prevKeptTotal
+	finalCounts := make(map[string]int)
+	for _, n := range working {
+		finalCounts[n.proto]++
+		if n.netType == "ws" {
+			finalCounts["ws"]++
+		}
+	}
+	fmt.Printf("Retention summary -> old kept: %d | old removed: %d | new added: %d | final total: %d\n",
+		prevKeptTotal, prevRemovedTotal, newPassed, len(working))
+	fmt.Printf("Final breakdown -> vless=%d | vmess=%d | trojan=%d | ws=%d\n",
+		finalCounts["vless"], finalCounts["vmess"], finalCounts["trojan"], finalCounts["ws"])
 
 	if len(working) > 0 {
 		t = time.Now()
@@ -173,6 +296,11 @@ func main() {
 		sort.Slice(working, func(i, j int) bool {
 			if working[i].country != working[j].country {
 				return working[i].country < working[j].country
+			}
+			iWS := working[i].netType == "ws"
+			jWS := working[j].netType == "ws"
+			if iWS != jWS {
+				return iWS
 			}
 			if working[i].proto != working[j].proto {
 				return working[i].proto < working[j].proto
@@ -330,6 +458,20 @@ func loadSources(path string) ([]string, error) {
 	return out, nil
 }
 
+func loadPrevURIs(path string) []string {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			fmt.Printf("  [warn] failed reading %s: %v\n", path, err)
+		}
+		return nil
+	}
+	return extractURIs(string(data))
+}
+
 func fetchAllSources(sources []string) []string {
 	client := &http.Client{Timeout: fetchTimeout}
 	sem := make(chan struct{}, 24)
@@ -348,7 +490,7 @@ func fetchAllSources(sources []string) []string {
 			if err != nil {
 				return
 			}
-			req.Header.Set("User-Agent", "v2ray-config-tester/2.1")
+			req.Header.Set("User-Agent", "v2ray-config-tester/2.3")
 			resp, err := client.Do(req)
 			if err != nil {
 				fmt.Printf("  [skip] %s (%v)\n", rawURL, err)
@@ -425,11 +567,29 @@ func decodeBase64Flexible(s string) ([]byte, error) {
 	return base64.RawURLEncoding.DecodeString(s)
 }
 
-func parseAndDedup(lines []string, cfg config) ([]*node, map[string]int) {
+func parseAndDedup(prevLines, newLines []string, cfg config) ([]*node, []*node, map[string]int) {
 	seen := make(map[string]bool)
 	counts := make(map[string]int)
-	var out []*node
-	for _, line := range lines {
+	var prevNodes, newNodes []*node
+
+	for _, line := range prevLines {
+		n := parseNode(line, cfg)
+		if n == nil || !isValidHost(n.host) {
+			continue
+		}
+		if seen[n.dedupKey] {
+			continue
+		}
+		seen[n.dedupKey] = true
+		n.fromPrev = true
+		counts[n.proto]++
+		if n.netType == "ws" {
+			counts["ws"]++
+		}
+		prevNodes = append(prevNodes, n)
+	}
+
+	for _, line := range newLines {
 		n := parseNode(line, cfg)
 		if n == nil || !isValidHost(n.host) {
 			continue
@@ -439,9 +599,12 @@ func parseAndDedup(lines []string, cfg config) ([]*node, map[string]int) {
 		}
 		seen[n.dedupKey] = true
 		counts[n.proto]++
-		out = append(out, n)
+		if n.netType == "ws" {
+			counts["ws"]++
+		}
+		newNodes = append(newNodes, n)
 	}
-	return out, counts
+	return prevNodes, newNodes, counts
 }
 
 func parseNode(raw string, cfg config) *node {
@@ -451,6 +614,9 @@ func parseNode(raw string, cfg config) *node {
 	case strings.HasPrefix(raw, "vmess://"):
 		return parseVMess(raw, cfg)
 	case strings.HasPrefix(raw, "trojan://"):
+		if !cfg.allowTrojan {
+			return nil
+		}
 		return parseTrojan(raw, cfg)
 	default:
 		return nil
@@ -545,7 +711,10 @@ func parseVLESS(raw string, cfg config) *node {
 	if err != nil {
 		return nil
 	}
-	uuid := strings.TrimSpace(u.User.Username())
+	var uuid string
+	if u.User != nil {
+		uuid = strings.TrimSpace(u.User.Username())
+	}
 	host := strings.TrimSpace(u.Hostname())
 	port, ok := parsePort(u.Port())
 	if !isValidUUID(uuid) || !isValidHost(host) || !ok {
@@ -615,6 +784,7 @@ func parseVLESS(raw string, cfg config) *node {
 	}
 
 	testSNI := resolveTestSNI(origSNI, host, cfg.targetSNI, cfg.testTargetSNI)
+	q.Set("security", "tls")
 	q.Set("sni", cfg.targetSNI)
 	q.Del("peer")
 	if cfg.allowInsecure {
@@ -644,6 +814,7 @@ func parseVLESS(raw string, cfg config) *node {
 		strings.ToLower(host), port, strings.ToLower(uuid), netType, strings.ToLower(wsHost), path)
 	return &node{
 		proto:    "vless",
+		netType:  netType,
 		host:     host,
 		port:     port,
 		isUDP:    netType == "quic",
@@ -764,6 +935,7 @@ func parseVMess(raw string, cfg config) *node {
 		strings.ToLower(host), port, strings.ToLower(uuid), netType, strings.ToLower(wsHost), path)
 	return &node{
 		proto:    "vmess",
+		netType:  netType,
 		host:     host,
 		port:     port,
 		isUDP:    netType == "quic",
@@ -789,7 +961,14 @@ func parseTrojan(raw string, cfg config) *node {
 	if err != nil {
 		return nil
 	}
-	pass := u.User.String()
+	// Properly decode percent-encoded characters and preserve user:pass Trojan credentials.
+	var pass string
+	if u.User != nil {
+		pass = u.User.Username()
+		if p, hasColon := u.User.Password(); hasColon {
+			pass = pass + ":" + p
+		}
+	}
 	host := strings.TrimSpace(u.Hostname())
 	port, ok := parsePort(u.Port())
 	if pass == "" || !isValidHost(host) || !ok {
@@ -797,8 +976,8 @@ func parseTrojan(raw string, cfg config) *node {
 	}
 
 	q := u.Query()
-	sec := strings.ToLower(q.Get("security"))
-	if sec == "none" || sec == "reality" {
+	sec := strings.ToLower(strings.TrimSpace(q.Get("security")))
+	if sec != "" && sec != "tls" {
 		return nil
 	}
 
@@ -849,6 +1028,8 @@ func parseTrojan(raw string, cfg config) *node {
 	}
 
 	testSNI := resolveTestSNI(origSNI, host, cfg.targetSNI, cfg.testTargetSNI)
+	// Always make TLS explicit on exported Trojan links for strict client parsers.
+	q.Set("security", "tls")
 	q.Set("sni", cfg.targetSNI)
 	q.Del("peer")
 	if cfg.allowInsecure {
@@ -878,6 +1059,7 @@ func parseTrojan(raw string, cfg config) *node {
 		strings.ToLower(host), port, pass, netType, strings.ToLower(wsHost), path)
 	return &node{
 		proto:    "trojan",
+		netType:  netType,
 		host:     host,
 		port:     port,
 		isUDP:    netType == "quic",
@@ -998,10 +1180,10 @@ func tcpPreFilter(nodes []*node, limit int) ([]*node, int, int) {
 	return out, len(addrs), int(aliveCount.Load())
 }
 
-func testAllBatches(nodes []*node, cfg config, stats *failStats) []*node {
+func testAllBatches(nodes []*node, cfg config, batchSize, concurrency int, timeout time.Duration, baseStats, ytStats *failStats) []*node {
 	var batches [][]*node
-	for i := 0; i < len(nodes); i += defaultBatchSize {
-		end := i + defaultBatchSize
+	for i := 0; i < len(nodes); i += batchSize {
+		end := i + batchSize
 		if end > len(nodes) {
 			end = len(nodes)
 		}
@@ -1017,7 +1199,7 @@ func testAllBatches(nodes []*node, cfg config, stats *failStats) []*node {
 	var mu sync.Mutex
 	var tested atomic.Int64
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, batchConcurrency)
+	sem := make(chan struct{}, concurrency)
 
 	for idx, batch := range batches {
 		wg.Add(1)
@@ -1030,7 +1212,7 @@ func testAllBatches(nodes []*node, cfg config, stats *failStats) []*node {
 			defer func() { portSlots <- slot }()
 
 			portStart := baseListenPort + slot*portStride
-			passed := runBatch(bIdx, len(batches), items, portStart, cfg, stats)
+			passed := runBatch(bIdx, len(batches), items, portStart, cfg, timeout, baseStats, ytStats)
 			done := tested.Add(int64(len(items)))
 			fmt.Printf("Progress: %d/%d tested | batch passed: %d\n", done, len(nodes), len(passed))
 
@@ -1045,7 +1227,7 @@ func testAllBatches(nodes []*node, cfg config, stats *failStats) []*node {
 	return working
 }
 
-func runBatch(batchIdx, totalBatches int, items []*node, portStart int, cfg config, stats *failStats) []*node {
+func runBatch(batchIdx, totalBatches int, items []*node, portStart int, cfg config, timeout time.Duration, baseStats, ytStats *failStats) []*node {
 	valid, dropped := filterValidConfigs(items, portStart, cfg.singBoxBin)
 	if dropped > 0 {
 		fmt.Printf("  [batch %d/%d] dropped %d invalid config(s) via sing-box check\n", batchIdx+1, totalBatches, dropped)
@@ -1053,14 +1235,14 @@ func runBatch(batchIdx, totalBatches int, items []*node, portStart int, cfg conf
 	if len(valid) == 0 {
 		return nil
 	}
-	return execValidatedGroup(batchIdx, totalBatches, valid, portStart, cfg, stats, 0)
+	return execValidatedGroup(batchIdx, totalBatches, valid, portStart, cfg, timeout, baseStats, ytStats, 0)
 }
 
-func execValidatedGroup(batchIdx, totalBatches int, items []*node, portStart int, cfg config, stats *failStats, depth int) []*node {
+func execValidatedGroup(batchIdx, totalBatches int, items []*node, portStart int, cfg config, timeout time.Duration, baseStats, ytStats *failStats, depth int) []*node {
 	if len(items) == 0 {
 		return nil
 	}
-	passed, started, errMsg := runSingBoxGroup(items, portStart, cfg, stats)
+	passed, started, errMsg := runSingBoxGroup(items, portStart, cfg, timeout, baseStats, ytStats)
 	if started {
 		return passed
 	}
@@ -1069,8 +1251,8 @@ func execValidatedGroup(batchIdx, totalBatches int, items []*node, portStart int
 		return nil
 	}
 	mid := len(items) / 2
-	left := execValidatedGroup(batchIdx, totalBatches, items[:mid], portStart, cfg, stats, depth+1)
-	right := execValidatedGroup(batchIdx, totalBatches, items[mid:], portStart+mid, cfg, stats, depth+1)
+	left := execValidatedGroup(batchIdx, totalBatches, items[:mid], portStart, cfg, timeout, baseStats, ytStats, depth+1)
+	right := execValidatedGroup(batchIdx, totalBatches, items[mid:], portStart+mid, cfg, timeout, baseStats, ytStats, depth+1)
 	return append(left, right...)
 }
 
@@ -1175,7 +1357,7 @@ func writeTempConfig(rawJSON []byte) (string, error) {
 	return tmpPath, nil
 }
 
-func runSingBoxGroup(items []*node, portStart int, cfg config, stats *failStats) ([]*node, bool, string) {
+func runSingBoxGroup(items []*node, portStart int, cfg config, timeout time.Duration, baseStats, ytStats *failStats) ([]*node, bool, string) {
 	if len(items) == 0 {
 		return nil, true, ""
 	}
@@ -1250,7 +1432,7 @@ func runSingBoxGroup(items []*node, portStart int, cfg config, stats *failStats)
 		wg.Add(1)
 		go func(idx int, n *node) {
 			defer wg.Done()
-			if !checkConfigWorks(portStart+idx, cfg.testURL, stats) {
+			if !checkConfigWorks(portStart+idx, cfg, timeout, baseStats, ytStats) {
 				return
 			}
 			mu.Lock()
@@ -1262,40 +1444,72 @@ func runSingBoxGroup(items []*node, portStart int, cfg config, stats *failStats)
 	return passed, true, ""
 }
 
-func checkConfigWorks(localPort int, testURL string, stats *failStats) bool {
+func checkConfigWorks(localPort int, cfg config, timeout time.Duration, baseStats, ytStats *failStats) bool {
 	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", localPort))
 	if err != nil {
-		stats.otherErr.Add(1)
+		baseStats.otherErr.Add(1)
 		return false
 	}
 	tr := &http.Transport{
 		Proxy:             http.ProxyURL(proxyURL),
 		DisableKeepAlives: true,
 	}
+	// Timeout is enforced per request via context so base204 and YouTube checks have separate budgets.
 	client := &http.Client{
 		Transport: tr,
-		Timeout:   proxyTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
 	defer tr.CloseIdleConnections()
 
-	ctx, cancel := context.WithTimeout(context.Background(), proxyTimeout)
+	// Step 1: fast HTTP 204 connectivity check.
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, testURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.testURL, nil)
 	if err != nil {
-		stats.otherErr.Add(1)
+		baseStats.otherErr.Add(1)
 		return false
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		stats.recordErr(err)
+		baseStats.recordErr(err)
 		return false
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
-		stats.badStatusErr.Add(1)
+		baseStats.badStatusErr.Add(1)
+		return false
+	}
+	baseStats.passedBase.Add(1)
+
+	if !cfg.checkYouTube {
+		return true
+	}
+
+	// Step 2: real HTTPS request to YouTube inside the same proxy tunnel (with strict TLS verification).
+	ytCtx, ytCancel := context.WithTimeout(context.Background(), cfg.ytTimeout)
+	defer ytCancel()
+	ytReq, err := http.NewRequestWithContext(ytCtx, http.MethodGet, cfg.ytTestURL, nil)
+	if err != nil {
+		ytStats.otherErr.Add(1)
+		return false
+	}
+	ytReq.Header.Set("User-Agent", ytUserAgent)
+	ytResp, err := client.Do(ytReq)
+	if err != nil {
+		ytStats.recordErr(err)
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(ytResp.Body, 4096))
+	ytResp.Body.Close()
+
+	ytOK := ytResp.StatusCode == http.StatusNoContent
+	if !strings.Contains(strings.ToLower(cfg.ytTestURL), "generate_204") {
+		ytOK = ytResp.StatusCode >= 200 && ytResp.StatusCode < 300
+	}
+	if !ytOK {
+		ytStats.badStatusErr.Add(1)
 		return false
 	}
 	return true
@@ -1472,7 +1686,7 @@ func writeOutputs(nodes []*node) error {
 			cc = "UN"
 		}
 		counts[cc]++
-		label := fmt.Sprintf("%s %s %02d", cc, strings.ToUpper(n.proto), counts[cc])
+		label := fmt.Sprintf("%s %s %s %02d", cc, strings.ToUpper(n.proto), strings.ToUpper(n.netType), counts[cc])
 		lines = append(lines, n.rewriteURI(label))
 	}
 	plain := strings.Join(lines, "\n")
