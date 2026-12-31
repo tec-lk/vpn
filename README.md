@@ -6,9 +6,9 @@ Automatically fetches public V2Ray configs listed in `sources.txt`, rewrites TLS
 :
 
 - **Plain (`working.txt`):**
-  `https://raw.githubusercontent.com/<YOUR_USERNAME>/<YOUR_REPO>/main/working.txt`
+  `https://raw.githubusercontent.com/tec-lk/vpn/main/working.txt`
 - **Base64 (`working-base64.txt`):**
-  `https://raw.githubusercontent.com/<YOUR_USERNAME>/<YOUR_REPO>/main/working-base64.txt`
+  `https://raw.githubusercontent.com/tec-lk/vpn/main/working-base64.txt`
 
 ## Configuration (Workflow Env Vars)
 
