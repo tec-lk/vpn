@@ -1,0 +1,1325 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	defaultTargetSNI = "youtube.com"
+	defaultTestURL   = "http://cp.cloudflare.com/generate_204"
+	defaultMaxTest   = 1500
+	defaultBatchSize = 35
+	fetchTimeout     = 15 * time.Second
+	tcpTimeout       = 2 * time.Second
+	proxyTimeout     = 6 * time.Second
+	maxFeedBytes     = 15 << 20 // 15 MiB per feed
+	baseListenPort   = 20000
+)
+
+var validSSMethods = map[string]bool{
+	"2022-blake3-aes-128-gcm":       true,
+	"2022-blake3-aes-256-gcm":       true,
+	"2022-blake3-chacha20-poly1305": true,
+	"none":                          true,
+	"aes-128-gcm":                   true,
+	"aes-192-gcm":                   true,
+	"aes-256-gcm":                   true,
+	"chacha20-ietf-poly1305":        true,
+	"xchacha20-ietf-poly1305":       true,
+	"aes-128-ctr":                   true,
+	"aes-192-ctr":                   true,
+	"aes-256-ctr":                   true,
+	"aes-128-cfb":                   true,
+	"aes-192-cfb":                   true,
+	"aes-256-cfb":                   true,
+	"rc4-md5":                       true,
+	"chacha20-ietf":                 true,
+	"xchacha20":                     true,
+}
+
+var validVMessSecurity = map[string]bool{
+	"auto":              true,
+	"none":              true,
+	"zero":              true,
+	"aes-128-gcm":       true,
+	"chacha20-poly1305": true,
+}
+
+type node struct {
+	proto      string
+	host       string
+	port       int
+	isTLS      bool
+	isUDP      bool
+	dedupKey   string
+	outbound   map[string]any
+	rewriteURI func(label string) string
+	latencyMS  int64
+	country    string
+}
+
+type config struct {
+	singBoxBin    string
+	sourcesFile   string
+	targetSNI     string
+	allowInsecure bool
+	requireTLS    bool
+	testURL       string
+	maxTest       int
+	ipinfoToken   string
+}
+
+func main() {
+	cfg := config{
+		singBoxBin:    envStr("SINGBOX_BIN", "sing-box"),
+		sourcesFile:   envStr("SOURCES_FILE", "sources.txt"),
+		targetSNI:     envStr("TARGET_SNI", defaultTargetSNI),
+		allowInsecure: envBool("ALLOW_INSECURE", true),
+		requireTLS:    envBool("REQUIRE_TLS", false),
+		testURL:       envStr("TEST_URL", defaultTestURL),
+		maxTest:       envInt("MAX_TEST", defaultMaxTest),
+		ipinfoToken:   strings.TrimSpace(os.Getenv("IPINFO_TOKEN")),
+	}
+
+	sources, err := loadSources(cfg.sourcesFile)
+	if err != nil || len(sources) == 0 {
+		fmt.Fprintf(os.Stderr, "failed to load sources from %s: %v\n", cfg.sourcesFile, err)
+		os.Exit(1)
+	}
+	fmt.Printf("Loaded %d source feeds | SNI=%s | allowInsecure=%v | requireTLS=%v\n",
+		len(sources), cfg.targetSNI, cfg.allowInsecure, cfg.requireTLS)
+
+	rawURIs := fetchAllSources(sources)
+	fmt.Printf("Fetched %d raw URI lines\n", len(rawURIs))
+
+	nodes := parseAndDedup(rawURIs, cfg)
+	fmt.Printf("Parsed %d unique valid configs\n", len(nodes))
+	if len(nodes) == 0 {
+		writeOutputs(nil)
+		return
+	}
+
+	// Shuffle so MAX_TEST samples across all feeds rather than just the first source.
+	rand.Shuffle(len(nodes), func(i, j int) { nodes[i], nodes[j] = nodes[j], nodes[i] })
+
+	candidates := tcpPreFilter(nodes)
+	fmt.Printf("TCP pre-filter passed %d candidates (UDP protocols bypassed TCP check)\n", len(candidates))
+
+	if cfg.maxTest > 0 && len(candidates) > cfg.maxTest {
+		candidates = candidates[:cfg.maxTest]
+		fmt.Printf("Capped test batch at %d candidates\n", len(candidates))
+	}
+
+	working := testAllBatches(candidates, cfg)
+	fmt.Printf("Working configs passing HTTP 204 test: %d\n", len(working))
+
+	if len(working) > 0 {
+		resolveCountries(working, cfg.ipinfoToken)
+		sort.Slice(working, func(i, j int) bool {
+			return working[i].latencyMS < working[j].latencyMS
+		})
+	}
+
+	if err := writeOutputs(working); err != nil {
+		fmt.Fprintf(os.Stderr, "failed writing outputs: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("Saved working.txt and working-base64.txt")
+}
+
+func envStr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envBool(key string, fallback bool) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return fallback
+	}
+	return b
+}
+
+func envInt(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fallback
+	}
+	return n
+}
+
+func loadSources(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if !seen[line] {
+			seen[line] = true
+			out = append(out, line)
+		}
+	}
+	return out, nil
+}
+
+func fetchAllSources(sources []string) []string {
+	client := &http.Client{Timeout: fetchTimeout}
+	sem := make(chan struct{}, 10)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var all []string
+
+	for _, src := range sources {
+		wg.Add(1)
+		go func(rawURL string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+			if err != nil {
+				return
+			}
+			req.Header.Set("User-Agent", "v2ray-config-tester/1.0")
+			resp, err := client.Do(req)
+			if err != nil {
+				fmt.Printf("  [skip] %s (%v)\n", rawURL, err)
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				fmt.Printf("  [skip] %s (HTTP %d)\n", rawURL, resp.StatusCode)
+				return
+			}
+			body, err := io.ReadAll(io.LimitReader(resp.Body, maxFeedBytes))
+			if err != nil {
+				return
+			}
+			uris := extractURIs(string(body))
+			fmt.Printf("  [ok]   %s -> %d URIs\n", rawURL, len(uris))
+			mu.Lock()
+			all = append(all, uris...)
+			mu.Unlock()
+		}(src)
+	}
+	wg.Wait()
+	return all
+}
+
+func extractURIs(body string) []string {
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return nil
+	}
+	if uris := scanLines(body); len(uris) > 0 {
+		return uris
+	}
+	// Try base64 decoding if no scheme prefixes were found in plain text.
+	compact := strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == ' ' || r == '\t' {
+			return -1
+		}
+		return r
+	}, body)
+	if decoded, err := decodeBase64Flexible(compact); err == nil {
+		return scanLines(string(decoded))
+	}
+	return nil
+}
+
+func scanLines(text string) []string {
+	var out []string
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if isSupportedScheme(line) {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func isSupportedScheme(s string) bool {
+	return strings.HasPrefix(s, "vless://") ||
+		strings.HasPrefix(s, "vmess://") ||
+		strings.HasPrefix(s, "trojan://") ||
+		strings.HasPrefix(s, "ss://") ||
+		strings.HasPrefix(s, "hysteria2://") ||
+		strings.HasPrefix(s, "hy2://") ||
+		strings.HasPrefix(s, "tuic://")
+}
+
+func decodeBase64Flexible(s string) ([]byte, error) {
+	s = strings.TrimSpace(s)
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
+		return b, nil
+	}
+	if b, err := base64.RawStdEncoding.DecodeString(s); err == nil {
+		return b, nil
+	}
+	if b, err := base64.URLEncoding.DecodeString(s); err == nil {
+		return b, nil
+	}
+	return base64.RawURLEncoding.DecodeString(s)
+}
+
+func parseAndDedup(lines []string, cfg config) []*node {
+	seen := make(map[string]bool)
+	var out []*node
+	for _, line := range lines {
+		n := parseNode(line, cfg)
+		if n == nil {
+			continue
+		}
+		if cfg.requireTLS && !n.isTLS {
+			continue
+		}
+		if seen[n.dedupKey] {
+			continue
+		}
+		seen[n.dedupKey] = true
+		out = append(out, n)
+	}
+	return out
+}
+
+func parseNode(raw string, cfg config) *node {
+	switch {
+	case strings.HasPrefix(raw, "vless://"):
+		return parseVLESS(raw, cfg)
+	case strings.HasPrefix(raw, "vmess://"):
+		return parseVMess(raw, cfg)
+	case strings.HasPrefix(raw, "trojan://"):
+		return parseTrojan(raw, cfg)
+	case strings.HasPrefix(raw, "ss://"):
+		return parseSS(raw)
+	case strings.HasPrefix(raw, "hysteria2://"), strings.HasPrefix(raw, "hy2://"):
+		return parseHysteria2(raw, cfg)
+	case strings.HasPrefix(raw, "tuic://"):
+		return parseTUIC(raw, cfg)
+	default:
+		return nil
+	}
+}
+
+func parsePort(p string) (int, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(p))
+	if err != nil || n < 1 || n > 65535 {
+		return 0, false
+	}
+	return n, true
+}
+
+func buildTransport(netType, path, host, serviceName string) (map[string]any, bool) {
+	switch strings.ToLower(netType) {
+	case "", "tcp", "raw":
+		return nil, true
+	case "ws":
+		t := map[string]any{"type": "ws"}
+		cleanPath := path
+		if cleanPath != "" {
+			if parsed, err := url.Parse(cleanPath); err == nil {
+				q := parsed.Query()
+				if edStr := q.Get("ed"); edStr != "" {
+					if ed, err := strconv.Atoi(edStr); err == nil && ed > 0 {
+						t["max_early_data"] = ed
+						t["early_data_header_name"] = "Sec-WebSocket-Protocol"
+						q.Del("ed")
+						parsed.RawQuery = q.Encode()
+						cleanPath = parsed.String()
+					}
+				}
+			}
+			t["path"] = cleanPath
+		}
+		if host != "" {
+			t["headers"] = map[string]string{"Host": host}
+		}
+		return t, true
+	case "grpc":
+		t := map[string]any{"type": "grpc"}
+		if serviceName != "" {
+			t["service_name"] = serviceName
+		}
+		return t, true
+	case "httpupgrade":
+		t := map[string]any{"type": "httpupgrade"}
+		if path != "" {
+			t["path"] = path
+		}
+		if host != "" {
+			t["host"] = host
+		}
+		return t, true
+	case "http", "h2":
+		t := map[string]any{"type": "http"}
+		if path != "" {
+			t["path"] = path
+		}
+		if host != "" {
+			t["host"] = []string{host}
+		}
+		return t, true
+	case "quic":
+		return map[string]any{"type": "quic"}, true
+	default:
+		// Skip transports not natively supported by upstream sing-box (e.g., xhttp, mkcp).
+		return nil, false
+	}
+}
+
+func splitALPN(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, p := range strings.Split(raw, ",") {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func parseVLESS(raw string, cfg config) *node {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil
+	}
+	uuid := u.User.Username()
+	host := u.Hostname()
+	port, ok := parsePort(u.Port())
+	if uuid == "" || host == "" || !ok {
+		return nil
+	}
+
+	q := u.Query()
+	enc := strings.ToLower(q.Get("encryption"))
+	if enc != "" && enc != "none" {
+		return nil
+	}
+	sec := strings.ToLower(q.Get("security"))
+	netType := strings.ToLower(q.Get("type"))
+	if netType == "" {
+		netType = "tcp"
+	}
+	path := q.Get("path")
+	wsHost := q.Get("host")
+	svcName := q.Get("serviceName")
+	if svcName == "" {
+		svcName = q.Get("service_name")
+	}
+
+	transport, ok := buildTransport(netType, path, wsHost, svcName)
+	if !ok {
+		return nil
+	}
+
+	ob := map[string]any{
+		"type":        "vless",
+		"server":      host,
+		"server_port": port,
+		"uuid":        uuid,
+	}
+	if flow := q.Get("flow"); flow == "xtls-rprx-vision" {
+		ob["flow"] = flow
+	}
+	if transport != nil {
+		ob["transport"] = transport
+	}
+
+	isTLS := false
+	fp := q.Get("fp")
+	switch sec {
+	case "tls":
+		isTLS = true
+		sni := q.Get("sni")
+		if cfg.targetSNI != "" {
+			sni = cfg.targetSNI
+			q.Set("sni", cfg.targetSNI)
+		}
+		if cfg.allowInsecure {
+			q.Set("allowInsecure", "1")
+		}
+		tlsObj := map[string]any{
+			"enabled":  true,
+			"insecure": cfg.allowInsecure,
+		}
+		if sni != "" {
+			tlsObj["server_name"] = sni
+		}
+		if alpn := splitALPN(q.Get("alpn")); len(alpn) > 0 {
+			tlsObj["alpn"] = alpn
+		}
+		if fp != "" {
+			tlsObj["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
+		}
+		ob["tls"] = tlsObj
+	case "reality":
+		isTLS = true
+		pbk := q.Get("pbk")
+		if pbk == "" {
+			return nil
+		}
+		if fp == "" {
+			fp = "chrome"
+		}
+		tlsObj := map[string]any{
+			"enabled": true,
+			"utls":    map[string]any{"enabled": true, "fingerprint": fp},
+			"reality": map[string]any{
+				"enabled":    true,
+				"public_key": pbk,
+				"short_id":   q.Get("sid"),
+			},
+		}
+		// Keep original SNI for Reality; changing it breaks the handshake.
+		if sni := q.Get("sni"); sni != "" {
+			tlsObj["server_name"] = sni
+		}
+		ob["tls"] = tlsObj
+	}
+
+	u.RawQuery = q.Encode()
+	copied := *u
+	dedupKey := fmt.Sprintf("vless|%s|%d|%s|%s|%s|%s", strings.ToLower(host), port, uuid, sec, netType, path)
+	return &node{
+		proto:    "vless",
+		host:     host,
+		port:     port,
+		isTLS:    isTLS,
+		dedupKey: dedupKey,
+		outbound: ob,
+		rewriteURI: func(label string) string {
+			c := copied
+			c.Fragment = label
+			return c.String()
+		},
+	}
+}
+
+func parseVMess(raw string, cfg config) *node {
+	encoded := strings.TrimPrefix(raw, "vmess://")
+	if idx := strings.Index(encoded, "#"); idx != -1 {
+		encoded = encoded[:idx]
+	}
+	decoded, err := decodeBase64Flexible(encoded)
+	if err != nil {
+		return nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(decoded, &m); err != nil {
+		return nil
+	}
+
+	host := mapStr(m, "add")
+	port := mapInt(m, "port")
+	uuid := mapStr(m, "id")
+	if host == "" || port < 1 || port > 65535 || uuid == "" {
+		return nil
+	}
+
+	scy := strings.ToLower(mapStr(m, "scy"))
+	if !validVMessSecurity[scy] {
+		scy = "auto"
+	}
+	netType := strings.ToLower(mapStr(m, "net"))
+	path := mapStr(m, "path")
+	wsHost := mapStr(m, "host")
+	transport, ok := buildTransport(netType, path, wsHost, path)
+	if !ok {
+		return nil
+	}
+
+	ob := map[string]any{
+		"type":        "vmess",
+		"server":      host,
+		"server_port": port,
+		"uuid":        uuid,
+		"security":    scy,
+		"alter_id":    mapInt(m, "aid"),
+	}
+	if transport != nil {
+		ob["transport"] = transport
+	}
+
+	isTLS := strings.EqualFold(mapStr(m, "tls"), "tls")
+	if isTLS {
+		sni := mapStr(m, "sni")
+		if cfg.targetSNI != "" {
+			sni = cfg.targetSNI
+			m["sni"] = cfg.targetSNI
+		}
+		tlsObj := map[string]any{
+			"enabled":  true,
+			"insecure": cfg.allowInsecure,
+		}
+		if sni != "" {
+			tlsObj["server_name"] = sni
+		}
+		if alpn := splitALPN(mapStr(m, "alpn")); len(alpn) > 0 {
+			tlsObj["alpn"] = alpn
+		}
+		if fp := mapStr(m, "fp"); fp != "" {
+			tlsObj["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
+		}
+		ob["tls"] = tlsObj
+	}
+
+	snapshot := make(map[string]any, len(m))
+	for k, v := range m {
+		snapshot[k] = v
+	}
+	dedupKey := fmt.Sprintf("vmess|%s|%d|%s|%v|%s|%s", strings.ToLower(host), port, uuid, isTLS, netType, path)
+	return &node{
+		proto:    "vmess",
+		host:     host,
+		port:     port,
+		isTLS:    isTLS,
+		dedupKey: dedupKey,
+		outbound: ob,
+		rewriteURI: func(label string) string {
+			c := make(map[string]any, len(snapshot)+1)
+			for k, v := range snapshot {
+				c[k] = v
+			}
+			c["ps"] = label
+			b, err := json.Marshal(c)
+			if err != nil {
+				return raw
+			}
+			return "vmess://" + base64.StdEncoding.EncodeToString(b)
+		},
+	}
+}
+
+func parseTrojan(raw string, cfg config) *node {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil
+	}
+	pass := u.User.String()
+	host := u.Hostname()
+	port, ok := parsePort(u.Port())
+	if pass == "" || host == "" || !ok {
+		return nil
+	}
+
+	q := u.Query()
+	netType := strings.ToLower(q.Get("type"))
+	path := q.Get("path")
+	wsHost := q.Get("host")
+	svcName := q.Get("serviceName")
+	if svcName == "" {
+		svcName = q.Get("service_name")
+	}
+	transport, ok := buildTransport(netType, path, wsHost, svcName)
+	if !ok {
+		return nil
+	}
+
+	ob := map[string]any{
+		"type":        "trojan",
+		"server":      host,
+		"server_port": port,
+		"password":    pass,
+	}
+	if transport != nil {
+		ob["transport"] = transport
+	}
+
+	isTLS := !strings.EqualFold(q.Get("security"), "none")
+	if isTLS {
+		sni := q.Get("sni")
+		if sni == "" {
+			sni = q.Get("peer")
+		}
+		if cfg.targetSNI != "" {
+			sni = cfg.targetSNI
+			q.Set("sni", cfg.targetSNI)
+		}
+		if cfg.allowInsecure {
+			q.Set("allowInsecure", "1")
+		}
+		tlsObj := map[string]any{
+			"enabled":  true,
+			"insecure": cfg.allowInsecure,
+		}
+		if sni != "" {
+			tlsObj["server_name"] = sni
+		}
+		if alpn := splitALPN(q.Get("alpn")); len(alpn) > 0 {
+			tlsObj["alpn"] = alpn
+		}
+		if fp := q.Get("fp"); fp != "" {
+			tlsObj["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
+		}
+		ob["tls"] = tlsObj
+	}
+
+	u.RawQuery = q.Encode()
+	copied := *u
+	dedupKey := fmt.Sprintf("trojan|%s|%d|%s|%s|%s", strings.ToLower(host), port, pass, netType, path)
+	return &node{
+		proto:    "trojan",
+		host:     host,
+		port:     port,
+		isTLS:    isTLS,
+		dedupKey: dedupKey,
+		outbound: ob,
+		rewriteURI: func(label string) string {
+			c := copied
+			c.Fragment = label
+			return c.String()
+		},
+	}
+}
+
+func parseSS(raw string) *node {
+	rest := strings.TrimPrefix(raw, "ss://")
+	if idx := strings.Index(rest, "#"); idx != -1 {
+		rest = rest[:idx]
+	}
+	if idx := strings.Index(rest, "?"); idx != -1 {
+		// Skip plugin-dependent SS links to keep testing clean.
+		if strings.Contains(rest[idx+1:], "plugin=") {
+			return nil
+		}
+		rest = rest[:idx]
+	}
+
+	var method, pass, host string
+	var port int
+
+	if at := strings.LastIndex(rest, "@"); at != -1 {
+		userPart := rest[:at]
+		hostPort := rest[at+1:]
+		h, pStr, err := net.SplitHostPort(hostPort)
+		if err != nil {
+			return nil
+		}
+		p, ok := parsePort(pStr)
+		if !ok {
+			return nil
+		}
+		host, port = h, p
+
+		creds := userPart
+		if !strings.Contains(creds, ":") {
+			dec, err := decodeBase64Flexible(userPart)
+			if err != nil {
+				return nil
+			}
+			creds = string(dec)
+		}
+		colon := strings.Index(creds, ":")
+		if colon == -1 {
+			return nil
+		}
+		method, pass = creds[:colon], creds[colon+1:]
+	} else {
+		dec, err := decodeBase64Flexible(rest)
+		if err != nil {
+			return nil
+		}
+		decoded := string(dec)
+		at := strings.LastIndex(decoded, "@")
+		if at == -1 {
+			return nil
+		}
+		creds := decoded[:at]
+		h, pStr, err := net.SplitHostPort(decoded[at+1:])
+		if err != nil {
+			return nil
+		}
+		p, ok := parsePort(pStr)
+		if !ok {
+			return nil
+		}
+		colon := strings.Index(creds, ":")
+		if colon == -1 {
+			return nil
+		}
+		method, pass, host, port = creds[:colon], creds[colon+1:], h, p
+	}
+
+	method = strings.ToLower(strings.TrimSpace(method))
+	if host == "" || pass == "" || !validSSMethods[method] {
+		return nil
+	}
+
+	userB64 := base64.RawURLEncoding.EncodeToString([]byte(method + ":" + pass))
+	hostPort := net.JoinHostPort(host, strconv.Itoa(port))
+	dedupKey := fmt.Sprintf("ss|%s|%d|%s|%s", strings.ToLower(host), port, method, pass)
+	return &node{
+		proto:    "ss",
+		host:     host,
+		port:     port,
+		isTLS:    false,
+		dedupKey: dedupKey,
+		outbound: map[string]any{
+			"type":        "shadowsocks",
+			"server":      host,
+			"server_port": port,
+			"method":      method,
+			"password":    pass,
+		},
+		rewriteURI: func(label string) string {
+			return fmt.Sprintf("ss://%s@%s#%s", userB64, hostPort, url.PathEscape(label))
+		},
+	}
+}
+
+func parseHysteria2(raw string, cfg config) *node {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil
+	}
+	host := u.Hostname()
+	port, ok := parsePort(u.Port())
+	if host == "" || !ok {
+		return nil
+	}
+	pass := u.User.String()
+	q := u.Query()
+
+	sni := q.Get("sni")
+	if cfg.targetSNI != "" {
+		sni = cfg.targetSNI
+		q.Set("sni", cfg.targetSNI)
+	}
+	if cfg.allowInsecure {
+		q.Set("insecure", "1")
+	}
+
+	tlsObj := map[string]any{
+		"enabled":  true,
+		"insecure": cfg.allowInsecure,
+	}
+	if sni != "" {
+		tlsObj["server_name"] = sni
+	}
+	if alpn := splitALPN(q.Get("alpn")); len(alpn) > 0 {
+		tlsObj["alpn"] = alpn
+	}
+
+	ob := map[string]any{
+		"type":        "hysteria2",
+		"server":      host,
+		"server_port": port,
+		"password":    pass,
+		"tls":         tlsObj,
+	}
+	if obfsType := strings.ToLower(q.Get("obfs")); obfsType == "salamander" || obfsType == "gecko" {
+		ob["obfs"] = map[string]any{
+			"type":     obfsType,
+			"password": q.Get("obfs-password"),
+		}
+	}
+
+	u.RawQuery = q.Encode()
+	copied := *u
+	dedupKey := fmt.Sprintf("hy2|%s|%d|%s", strings.ToLower(host), port, pass)
+	return &node{
+		proto:    "hy2",
+		host:     host,
+		port:     port,
+		isTLS:    true,
+		isUDP:    true,
+		dedupKey: dedupKey,
+		outbound: ob,
+		rewriteURI: func(label string) string {
+			c := copied
+			c.Fragment = label
+			return c.String()
+		},
+	}
+}
+
+func parseTUIC(raw string, cfg config) *node {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil
+	}
+	uuid := u.User.Username()
+	pass, _ := u.User.Password()
+	host := u.Hostname()
+	port, ok := parsePort(u.Port())
+	if uuid == "" || host == "" || !ok {
+		return nil
+	}
+	q := u.Query()
+
+	sni := q.Get("sni")
+	if cfg.targetSNI != "" {
+		sni = cfg.targetSNI
+		q.Set("sni", cfg.targetSNI)
+	}
+	if cfg.allowInsecure {
+		q.Set("allow_insecure", "1")
+	}
+
+	tlsObj := map[string]any{
+		"enabled":  true,
+		"insecure": cfg.allowInsecure,
+	}
+	if sni != "" {
+		tlsObj["server_name"] = sni
+	}
+	if alpn := splitALPN(q.Get("alpn")); len(alpn) > 0 {
+		tlsObj["alpn"] = alpn
+	}
+
+	cc := strings.ToLower(q.Get("congestion_control"))
+	if cc != "cubic" && cc != "new_reno" && cc != "bbr" {
+		cc = "bbr"
+	}
+	udpMode := strings.ToLower(q.Get("udp_relay_mode"))
+	if udpMode != "native" && udpMode != "quic" {
+		udpMode = "native"
+	}
+
+	ob := map[string]any{
+		"type":               "tuic",
+		"server":             host,
+		"server_port":        port,
+		"uuid":               uuid,
+		"password":           pass,
+		"congestion_control": cc,
+		"udp_relay_mode":     udpMode,
+		"tls":                tlsObj,
+	}
+
+	u.RawQuery = q.Encode()
+	copied := *u
+	dedupKey := fmt.Sprintf("tuic|%s|%d|%s", strings.ToLower(host), port, uuid)
+	return &node{
+		proto:    "tuic",
+		host:     host,
+		port:     port,
+		isTLS:    true,
+		isUDP:    true,
+		dedupKey: dedupKey,
+		outbound: ob,
+		rewriteURI: func(label string) string {
+			c := copied
+			c.Fragment = label
+			return c.String()
+		},
+	}
+}
+
+func mapStr(m map[string]any, key string) string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	switch t := v.(type) {
+	case string:
+		return strings.TrimSpace(t)
+	case float64:
+		return strconv.FormatInt(int64(t), 10)
+	case bool:
+		if t {
+			return "true"
+		}
+		return "false"
+	default:
+		return strings.TrimSpace(fmt.Sprint(t))
+	}
+}
+
+func mapInt(m map[string]any, key string) int {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return 0
+	}
+	switch t := v.(type) {
+	case float64:
+		return int(t)
+	case int:
+		return t
+	case string:
+		n, _ := strconv.Atoi(strings.TrimSpace(t))
+		return n
+	default:
+		return 0
+	}
+}
+
+func tcpPreFilter(nodes []*node) []*node {
+	sem := make(chan struct{}, 200)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var out []*node
+
+	for _, n := range nodes {
+		if n.isUDP {
+			mu.Lock()
+			out = append(out, n)
+			mu.Unlock()
+			continue
+		}
+		wg.Add(1)
+		go func(item *node) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			conn, err := net.DialTimeout("tcp", net.JoinHostPort(item.host, strconv.Itoa(item.port)), tcpTimeout)
+			if err != nil {
+				return
+			}
+			conn.Close()
+			mu.Lock()
+			out = append(out, item)
+			mu.Unlock()
+		}(n)
+	}
+	wg.Wait()
+	return out
+}
+
+func testAllBatches(nodes []*node, cfg config) []*node {
+	var batches [][]*node
+	for i := 0; i < len(nodes); i += defaultBatchSize {
+		end := i + defaultBatchSize
+		if end > len(nodes) {
+			end = len(nodes)
+		}
+		batches = append(batches, nodes[i:end])
+	}
+
+	var working []*node
+	var mu sync.Mutex
+	var tested atomic.Int64
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 3)
+
+	for idx, batch := range batches {
+		wg.Add(1)
+		go func(batchIdx int, items []*node) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			portStart := baseListenPort + batchIdx*100
+			passed := runBatch(items, portStart, cfg)
+			done := tested.Add(int64(len(items)))
+			fmt.Printf("Progress: %d/%d tested | batch passed: %d\n", done, len(nodes), len(passed))
+
+			if len(passed) > 0 {
+				mu.Lock()
+				working = append(working, passed...)
+				mu.Unlock()
+			}
+		}(idx, batch)
+	}
+	wg.Wait()
+	return working
+}
+
+func runBatch(items []*node, portStart int, cfg config) []*node {
+	passed, started := runSingBoxGroup(items, portStart, cfg)
+	if started {
+		return passed
+	}
+	// If one invalid URI prevented the whole batch from starting, retry nodes individually.
+	if len(items) == 1 {
+		return nil
+	}
+	var recovered []*node
+	for i, item := range items {
+		p, ok := runSingBoxGroup([]*node{item}, portStart+i, cfg)
+		if ok && len(p) > 0 {
+			recovered = append(recovered, p...)
+		}
+	}
+	return recovered
+}
+
+func runSingBoxGroup(items []*node, portStart int, cfg config) ([]*node, bool) {
+	inbounds := make([]map[string]any, 0, len(items))
+	outbounds := make([]map[string]any, 0, len(items)+1)
+	rules := make([]map[string]any, 0, len(items))
+
+	for i, item := range items {
+		inTag := fmt.Sprintf("in-%d", i)
+		outTag := fmt.Sprintf("out-%d", i)
+		inbounds = append(inbounds, map[string]any{
+			"type":        "mixed",
+			"tag":         inTag,
+			"listen":      "127.0.0.1",
+			"listen_port": portStart + i,
+		})
+		obCopy := make(map[string]any, len(item.outbound)+1)
+		for k, v := range item.outbound {
+			obCopy[k] = v
+		}
+		obCopy["tag"] = outTag
+		outbounds = append(outbounds, obCopy)
+		rules = append(rules, map[string]any{
+			"inbound":  []string{inTag},
+			"outbound": outTag,
+		})
+	}
+	outbounds = append(outbounds, map[string]any{"type": "direct", "tag": "direct"})
+
+	sbCfg := map[string]any{
+		"log": map[string]any{"level": "fatal"},
+		"dns": map[string]any{
+			"servers": []map[string]any{
+				{"type": "udp", "tag": "dns-direct", "server": "1.1.1.1"},
+			},
+		},
+		"inbounds":  inbounds,
+		"outbounds": outbounds,
+		"route": map[string]any{
+			"default_domain_resolver": "dns-direct",
+			"rules":                   rules,
+			"final":                   "direct",
+		},
+	}
+
+	rawJSON, err := json.Marshal(sbCfg)
+	if err != nil {
+		return nil, false
+	}
+	tmp, err := os.CreateTemp("", "singbox-*.json")
+	if err != nil {
+		return nil, false
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmp.Write(rawJSON); err != nil {
+		tmp.Close()
+		return nil, false
+	}
+	tmp.Close()
+
+	cmd := exec.Command(cfg.singBoxBin, "run", "-c", tmpPath)
+	if err := cmd.Start(); err != nil {
+		return nil, false
+	}
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- cmd.Wait() }()
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		<-doneCh
+	}()
+
+	// Wait until local mixed listener opens or sing-box exits prematurely.
+	firstAddr := fmt.Sprintf("127.0.0.1:%d", portStart)
+	ready := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case <-doneCh:
+			return nil, false
+		default:
+		}
+		c, err := net.DialTimeout("tcp", firstAddr, 100*time.Millisecond)
+		if err == nil {
+			c.Close()
+			ready = true
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if !ready {
+		return nil, false
+	}
+
+	var passed []*node
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for i, item := range items {
+		wg.Add(1)
+		go func(idx int, n *node) {
+			defer wg.Done()
+			latency, ok := checkHTTP204(portStart+idx, cfg.testURL)
+			if !ok {
+				return
+			}
+			n.latencyMS = latency
+			mu.Lock()
+			passed = append(passed, n)
+			mu.Unlock()
+		}(i, item)
+	}
+	wg.Wait()
+	return passed, true
+}
+
+func checkHTTP204(localPort int, testURL string) (int64, bool) {
+	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", localPort))
+	if err != nil {
+		return 0, false
+	}
+	tr := &http.Transport{
+		Proxy:             http.ProxyURL(proxyURL),
+		DisableKeepAlives: true,
+	}
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   proxyTimeout,
+	}
+	defer tr.CloseIdleConnections()
+
+	ctx, cancel := context.WithTimeout(context.Background(), proxyTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, testURL, nil)
+	if err != nil {
+		return 0, false
+	}
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, false
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		return 0, false
+	}
+	return time.Since(start).Milliseconds(), true
+}
+
+func resolveCountries(nodes []*node, ipinfoToken string) {
+	client := &http.Client{Timeout: 5 * time.Second}
+	var mu sync.Mutex
+	cache := make(map[string]string)
+
+	for _, n := range nodes {
+		ip := resolveIP(n.host)
+		if ip == "" {
+			n.country = "UN"
+			continue
+		}
+		mu.Lock()
+		cc, found := cache[ip]
+		mu.Unlock()
+		if !found {
+			cc = lookupCountry(client, ip, ipinfoToken)
+			if cc == "" {
+				cc = "UN"
+			}
+			mu.Lock()
+			cache[ip] = cc
+			mu.Unlock()
+			// Gentle pause only when falling back to rate-limited free ip-api.com.
+			if ipinfoToken == "" {
+				time.Sleep(1400 * time.Millisecond)
+			}
+		}
+		n.country = cc
+	}
+}
+
+func resolveIP(host string) string {
+	if parsed := net.ParseIP(host); parsed != nil {
+		return parsed.String()
+	}
+	ips, err := net.LookupIP(host)
+	if err != nil || len(ips) == 0 {
+		return ""
+	}
+	for _, ip := range ips {
+		if ip4 := ip.To4(); ip4 != nil {
+			return ip4.String()
+		}
+	}
+	return ips[0].String()
+}
+
+func lookupCountry(client *http.Client, ip, ipinfoToken string) string {
+	if ipinfoToken != "" {
+		endpoint := fmt.Sprintf("https://api.ipinfo.io/lite/%s?token=%s", url.PathEscape(ip), url.QueryEscape(ipinfoToken))
+		resp, err := client.Get(endpoint)
+		if err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				var res struct {
+					CountryCode string `json:"country_code"`
+				}
+				if json.NewDecoder(resp.Body).Decode(&res) == nil && len(res.CountryCode) == 2 {
+					return strings.ToUpper(res.CountryCode)
+				}
+			}
+		}
+	}
+
+	// Fallback if IPINFO_TOKEN is not configured or unavailable.
+	fallbackURL := fmt.Sprintf("http://ip-api.com/json/%s?fields=status,countryCode", url.PathEscape(ip))
+	resp, err := client.Get(fallbackURL)
+	if err != nil {
+		return "UN"
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "UN"
+	}
+	var res struct {
+		Status      string `json:"status"`
+		CountryCode string `json:"countryCode"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&res) == nil && res.Status == "success" && len(res.CountryCode) == 2 {
+		return strings.ToUpper(res.CountryCode)
+	}
+	return "UN"
+}
+
+func writeOutputs(nodes []*node) error {
+	lines := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		cc := n.country
+		if cc == "" {
+			cc = "UN"
+		}
+		label := fmt.Sprintf("%s %s %dms", cc, strings.ToUpper(n.proto), n.latencyMS)
+		lines = append(lines, n.rewriteURI(label))
+	}
+	plain := strings.Join(lines, "\n")
+	if len(lines) > 0 {
+		plain += "\n"
+	}
+	if err := os.WriteFile("working.txt", []byte(plain), 0644); err != nil {
+		return err
+	}
+	b64 := base64.StdEncoding.EncodeToString([]byte(plain))
+	return os.WriteFile("working-base64.txt", []byte(b64), 0644)
+}
