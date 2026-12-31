@@ -34,12 +34,13 @@ jobs:
           rm -rf sing-box.tar.gz "sing-box-${SINGBOX_VERSION}-linux-amd64"
           sing-box version
 
-      - name: Fetch, filter TLS+WS, rewrite SNI, test, and tag working configs
+      - name: Fetch, filter TLS, rewrite SNI, test, and tag working configs
         env:
           IPINFO_TOKEN: ${{ secrets.IPINFO_TOKEN }}
           TARGET_SNI: "youtube.com"
+          TEST_TARGET_SNI: "true"
           ALLOW_INSECURE: "true"
-          WS_ONLY: "true"
+          WS_ONLY: "false"
           MAX_TEST: "0"
           TEST_URL: "http://cp.cloudflare.com/generate_204"
         run: |
