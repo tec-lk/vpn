@@ -1,0 +1,42 @@
+name: Update proxy list
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 */6 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-list
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.23"
+          cache: false
+
+      - name: Install sing-box
+        run: |
+          V=1.11.15
+          curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v$V/sing-box-$V-linux-amd64.tar.gz" | tar xz -C /tmp
+          sudo install /tmp/sing-box-$V-linux-amd64/sing-box /usr/local/bin/sing-box
+
+      - name: Test proxies
+        run: go run tester.go
+
+      - name: Push results
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add V2ray.txt v2ray-working-plain.txt v2ray-working-base64.txt hysteria2.txt
+          git diff --cached --quiet && exit 0
+          git commit -m "Working list update $(date -u +%Y-%m-%d-%H%M)"
+          git push
