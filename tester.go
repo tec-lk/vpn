@@ -29,7 +29,7 @@ const (
 	batchConcurrency = 5
 	fetchTimeout     = 10 * time.Second
 	tcpTimeout       = 1000 * time.Millisecond
-	proxyTimeout     = 3 * time.Second
+	proxyTimeout     = 5 * time.Second
 	maxFeedBytes     = 15 << 20 // 15 MiB per feed
 	baseListenPort   = 15000
 	portStride       = defaultBatchSize + 50
@@ -68,10 +68,33 @@ type node struct {
 	country    string
 }
 
+type failStats struct {
+	tlsErr       atomic.Int64
+	timeoutErr   atomic.Int64
+	eofResetErr  atomic.Int64
+	badStatusErr atomic.Int64
+	otherErr     atomic.Int64
+}
+
+func (s *failStats) recordErr(err error) {
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded"):
+		s.timeoutErr.Add(1)
+	case strings.Contains(msg, "tls") || strings.Contains(msg, "x509") || strings.Contains(msg, "handshake") || strings.Contains(msg, "unrecognized name"):
+		s.tlsErr.Add(1)
+	case strings.Contains(msg, "eof") || strings.Contains(msg, "reset") || strings.Contains(msg, "broken pipe"):
+		s.eofResetErr.Add(1)
+	default:
+		s.otherErr.Add(1)
+	}
+}
+
 type config struct {
 	singBoxBin    string
 	sourcesFile   string
 	targetSNI     string
+	testTargetSNI bool
 	allowInsecure bool
 	wsOnly        bool
 	testURL       string
@@ -85,8 +108,9 @@ func main() {
 		singBoxBin:    envStr("SINGBOX_BIN", "sing-box"),
 		sourcesFile:   envStr("SOURCES_FILE", "sources.txt"),
 		targetSNI:     envStr("TARGET_SNI", defaultTargetSNI),
+		testTargetSNI: envBool("TEST_TARGET_SNI", true),
 		allowInsecure: envBool("ALLOW_INSECURE", true),
-		wsOnly:        envBool("WS_ONLY", true),
+		wsOnly:        envBool("WS_ONLY", false),
 		testURL:       envStr("TEST_URL", defaultTestURL),
 		maxTest:       envInt("MAX_TEST", defaultMaxTest),
 		ipinfoToken:   strings.TrimSpace(os.Getenv("IPINFO_TOKEN")),
@@ -97,8 +121,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed to load sources from %s: %v\n", cfg.sourcesFile, err)
 		os.Exit(1)
 	}
-	fmt.Printf("Loaded %d feeds | filter=VLESS,VMess,Trojan + TLS (no Reality) | wsOnly=%v | SNI=%s | maxTest=%d (0=all)\n",
-		len(sources), cfg.wsOnly, cfg.targetSNI, cfg.maxTest)
+	fmt.Printf("Loaded %d feeds | filter=VLESS,VMess,Trojan + TLS (no Reality) | wsOnly=%v | outSNI=%s | testTargetSNI=%v | maxTest=%d (0=all)\n",
+		len(sources), cfg.wsOnly, cfg.targetSNI, cfg.testTargetSNI, cfg.maxTest)
 
 	t := time.Now()
 	rawURIs := fetchAllSources(sources)
@@ -134,9 +158,12 @@ func main() {
 	}
 
 	t = time.Now()
-	working := testAllBatches(candidates, cfg)
+	stats := &failStats{}
+	working := testAllBatches(candidates, cfg, stats)
 	fmt.Printf("Working configs (strict HTTP 204): %d/%d in %s\n",
 		len(working), len(candidates), time.Since(t).Round(time.Millisecond))
+	fmt.Printf("Failure breakdown -> eof/reset=%d | timeout=%d | tls=%d | bad_status=%d | other=%d\n",
+		stats.eofResetErr.Load(), stats.timeoutErr.Load(), stats.tlsErr.Load(), stats.badStatusErr.Load(), stats.otherErr.Load())
 
 	if len(working) > 0 {
 		t = time.Now()
@@ -254,6 +281,20 @@ func resolveWSHost(wsHost, origSNI, serverHost, targetSNI string) string {
 	return ""
 }
 
+func resolveTestSNI(origSNI, serverHost, targetSNI string, useTarget bool) string {
+	if useTarget {
+		return targetSNI
+	}
+	origSNI = strings.TrimSpace(origSNI)
+	if origSNI != "" && !strings.ContainsAny(origSNI, " \t\r\n") {
+		return origSNI
+	}
+	if net.ParseIP(serverHost) == nil {
+		return serverHost
+	}
+	return ""
+}
+
 func lastLine(s, fallback string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -307,7 +348,7 @@ func fetchAllSources(sources []string) []string {
 			if err != nil {
 				return
 			}
-			req.Header.Set("User-Agent", "v2ray-config-tester/2.0")
+			req.Header.Set("User-Agent", "v2ray-config-tester/2.1")
 			resp, err := client.Do(req)
 			if err != nil {
 				fmt.Printf("  [skip] %s (%v)\n", rawURL, err)
@@ -482,20 +523,19 @@ func buildTransport(netType, path, host, serviceName string) (map[string]any, bo
 }
 
 func splitALPN(raw string, isWS bool) []string {
+	// Force http/1.1 on WebSocket configs so uTLS/h2 never breaks WS upgrades.
+	if isWS {
+		return []string{"http/1.1"}
+	}
 	if raw == "" {
 		return nil
 	}
 	var out []string
 	for _, p := range strings.Split(raw, ",") {
 		p = strings.TrimSpace(strings.ToLower(p))
-		if p == "" {
-			continue
+		if p != "" {
+			out = append(out, p)
 		}
-		// WebSocket over TCP does not use h3.
-		if isWS && p == "h3" {
-			continue
-		}
-		out = append(out, p)
 	}
 	return out
 }
@@ -518,7 +558,7 @@ func parseVLESS(raw string, cfg config) *node {
 		return nil
 	}
 
-	// Only accept standard TLS (drops non-TLS and Reality so every node uses TARGET_SNI).
+	// Only accept standard TLS (drops non-TLS and Reality so every output link uses TARGET_SNI).
 	if strings.ToLower(q.Get("security")) != "tls" {
 		return nil
 	}
@@ -565,8 +605,7 @@ func parseVLESS(raw string, cfg config) *node {
 		"server_port": port,
 		"uuid":        uuid,
 	}
-	// xtls-rprx-vision is invalid on WebSocket.
-	if flow := q.Get("flow"); flow == "xtls-rprx-vision" && netType != "ws" {
+	if flow := q.Get("flow"); flow == "xtls-rprx-vision" && netType == "tcp" {
 		ob["flow"] = flow
 	} else {
 		q.Del("flow")
@@ -575,17 +614,19 @@ func parseVLESS(raw string, cfg config) *node {
 		ob["transport"] = transport
 	}
 
-	sni := cfg.targetSNI
-	q.Set("sni", sni)
+	testSNI := resolveTestSNI(origSNI, host, cfg.targetSNI, cfg.testTargetSNI)
+	q.Set("sni", cfg.targetSNI)
 	q.Del("peer")
 	if cfg.allowInsecure {
 		q.Set("allowInsecure", "1")
 	}
 
 	tlsObj := map[string]any{
-		"enabled":     true,
-		"insecure":    cfg.allowInsecure,
-		"server_name": sni,
+		"enabled":  true,
+		"insecure": cfg.allowInsecure,
+	}
+	if testSNI != "" {
+		tlsObj["server_name"] = testSNI
 	}
 	if alpn := splitALPN(q.Get("alpn"), netType == "ws"); len(alpn) > 0 {
 		tlsObj["alpn"] = alpn
@@ -637,7 +678,6 @@ func parseVMess(raw string, cfg config) *node {
 		return nil
 	}
 
-	// Only accept TLS VMess configs.
 	if !strings.EqualFold(mapStr(m, "tls"), "tls") {
 		return nil
 	}
@@ -692,17 +732,19 @@ func parseVMess(raw string, cfg config) *node {
 		ob["transport"] = transport
 	}
 
-	sni := cfg.targetSNI
+	testSNI := resolveTestSNI(origSNI, host, cfg.targetSNI, cfg.testTargetSNI)
 	m["tls"] = "tls"
-	m["sni"] = sni
+	m["sni"] = cfg.targetSNI
 	m["scy"] = scy
 	m["aid"] = aid
 	m["port"] = port
 
 	tlsObj := map[string]any{
-		"enabled":     true,
-		"insecure":    cfg.allowInsecure,
-		"server_name": sni,
+		"enabled":  true,
+		"insecure": cfg.allowInsecure,
+	}
+	if testSNI != "" {
+		tlsObj["server_name"] = testSNI
 	}
 	if alpn := splitALPN(mapStr(m, "alpn"), netType == "ws"); len(alpn) > 0 {
 		tlsObj["alpn"] = alpn
@@ -756,7 +798,6 @@ func parseTrojan(raw string, cfg config) *node {
 
 	q := u.Query()
 	sec := strings.ToLower(q.Get("security"))
-	// Trojan defaults to TLS; reject explicit non-TLS or Reality.
 	if sec == "none" || sec == "reality" {
 		return nil
 	}
@@ -807,17 +848,19 @@ func parseTrojan(raw string, cfg config) *node {
 		ob["transport"] = transport
 	}
 
-	sni := cfg.targetSNI
-	q.Set("sni", sni)
+	testSNI := resolveTestSNI(origSNI, host, cfg.targetSNI, cfg.testTargetSNI)
+	q.Set("sni", cfg.targetSNI)
 	q.Del("peer")
 	if cfg.allowInsecure {
 		q.Set("allowInsecure", "1")
 	}
 
 	tlsObj := map[string]any{
-		"enabled":     true,
-		"insecure":    cfg.allowInsecure,
-		"server_name": sni,
+		"enabled":  true,
+		"insecure": cfg.allowInsecure,
+	}
+	if testSNI != "" {
+		tlsObj["server_name"] = testSNI
 	}
 	if alpn := splitALPN(q.Get("alpn"), netType == "ws"); len(alpn) > 0 {
 		tlsObj["alpn"] = alpn
@@ -886,7 +929,6 @@ func mapInt(m map[string]any, key string) int {
 	}
 }
 
-// tcpPreFilter dials each unique TCP host:port once, massively speeding up shared CDN endpoints.
 func tcpPreFilter(nodes []*node, limit int) ([]*node, int, int) {
 	var out []*node
 	byAddr := make(map[string][]*node)
@@ -956,7 +998,7 @@ func tcpPreFilter(nodes []*node, limit int) ([]*node, int, int) {
 	return out, len(addrs), int(aliveCount.Load())
 }
 
-func testAllBatches(nodes []*node, cfg config) []*node {
+func testAllBatches(nodes []*node, cfg config, stats *failStats) []*node {
 	var batches [][]*node
 	for i := 0; i < len(nodes); i += defaultBatchSize {
 		end := i + defaultBatchSize
@@ -988,7 +1030,7 @@ func testAllBatches(nodes []*node, cfg config) []*node {
 			defer func() { portSlots <- slot }()
 
 			portStart := baseListenPort + slot*portStride
-			passed := runBatch(bIdx, len(batches), items, portStart, cfg)
+			passed := runBatch(bIdx, len(batches), items, portStart, cfg, stats)
 			done := tested.Add(int64(len(items)))
 			fmt.Printf("Progress: %d/%d tested | batch passed: %d\n", done, len(nodes), len(passed))
 
@@ -1003,7 +1045,7 @@ func testAllBatches(nodes []*node, cfg config) []*node {
 	return working
 }
 
-func runBatch(batchIdx, totalBatches int, items []*node, portStart int, cfg config) []*node {
+func runBatch(batchIdx, totalBatches int, items []*node, portStart int, cfg config, stats *failStats) []*node {
 	valid, dropped := filterValidConfigs(items, portStart, cfg.singBoxBin)
 	if dropped > 0 {
 		fmt.Printf("  [batch %d/%d] dropped %d invalid config(s) via sing-box check\n", batchIdx+1, totalBatches, dropped)
@@ -1011,14 +1053,14 @@ func runBatch(batchIdx, totalBatches int, items []*node, portStart int, cfg conf
 	if len(valid) == 0 {
 		return nil
 	}
-	return execValidatedGroup(batchIdx, totalBatches, valid, portStart, cfg, 0)
+	return execValidatedGroup(batchIdx, totalBatches, valid, portStart, cfg, stats, 0)
 }
 
-func execValidatedGroup(batchIdx, totalBatches int, items []*node, portStart int, cfg config, depth int) []*node {
+func execValidatedGroup(batchIdx, totalBatches int, items []*node, portStart int, cfg config, stats *failStats, depth int) []*node {
 	if len(items) == 0 {
 		return nil
 	}
-	passed, started, errMsg := runSingBoxGroup(items, portStart, cfg)
+	passed, started, errMsg := runSingBoxGroup(items, portStart, cfg, stats)
 	if started {
 		return passed
 	}
@@ -1027,8 +1069,8 @@ func execValidatedGroup(batchIdx, totalBatches int, items []*node, portStart int
 		return nil
 	}
 	mid := len(items) / 2
-	left := execValidatedGroup(batchIdx, totalBatches, items[:mid], portStart, cfg, depth+1)
-	right := execValidatedGroup(batchIdx, totalBatches, items[mid:], portStart+mid, cfg, depth+1)
+	left := execValidatedGroup(batchIdx, totalBatches, items[:mid], portStart, cfg, stats, depth+1)
+	right := execValidatedGroup(batchIdx, totalBatches, items[mid:], portStart+mid, cfg, stats, depth+1)
 	return append(left, right...)
 }
 
@@ -1133,7 +1175,7 @@ func writeTempConfig(rawJSON []byte) (string, error) {
 	return tmpPath, nil
 }
 
-func runSingBoxGroup(items []*node, portStart int, cfg config) ([]*node, bool, string) {
+func runSingBoxGroup(items []*node, portStart int, cfg config, stats *failStats) ([]*node, bool, string) {
 	if len(items) == 0 {
 		return nil, true, ""
 	}
@@ -1208,7 +1250,7 @@ func runSingBoxGroup(items []*node, portStart int, cfg config) ([]*node, bool, s
 		wg.Add(1)
 		go func(idx int, n *node) {
 			defer wg.Done()
-			if !checkConfigWorks(portStart+idx, cfg.testURL) {
+			if !checkConfigWorks(portStart+idx, cfg.testURL, stats) {
 				return
 			}
 			mu.Lock()
@@ -1220,10 +1262,10 @@ func runSingBoxGroup(items []*node, portStart int, cfg config) ([]*node, bool, s
 	return passed, true, ""
 }
 
-// checkConfigWorks performs a strict HTTP 204 pass/fail check with no ping or latency measurement.
-func checkConfigWorks(localPort int, testURL string) bool {
+func checkConfigWorks(localPort int, testURL string, stats *failStats) bool {
 	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", localPort))
 	if err != nil {
+		stats.otherErr.Add(1)
 		return false
 	}
 	tr := &http.Transport{
@@ -1243,14 +1285,20 @@ func checkConfigWorks(localPort int, testURL string) bool {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, testURL, nil)
 	if err != nil {
+		stats.otherErr.Add(1)
 		return false
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		stats.recordErr(err)
 		return false
 	}
 	resp.Body.Close()
-	return resp.StatusCode == http.StatusNoContent
+	if resp.StatusCode != http.StatusNoContent {
+		stats.badStatusErr.Add(1)
+		return false
+	}
+	return true
 }
 
 func resolveCountries(nodes []*node, ipinfoToken string) {
