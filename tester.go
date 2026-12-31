@@ -24,16 +24,16 @@ import (
 const (
 	defaultTargetSNI = "youtube.com"
 	defaultTestURL   = "http://cp.cloudflare.com/generate_204"
-	defaultMaxTest   = 1500
-	defaultBatchSize = 150
-	batchConcurrency = 4
+	defaultMaxTest   = 0 // 0 = test ALL matching servers (no cap)
+	defaultBatchSize = 250
+	batchConcurrency = 5
 	fetchTimeout     = 10 * time.Second
-	tcpTimeout       = 1200 * time.Millisecond
-	proxyTimeout     = 4 * time.Second
+	tcpTimeout       = 1000 * time.Millisecond
+	proxyTimeout     = 3 * time.Second
 	maxFeedBytes     = 15 << 20 // 15 MiB per feed
 	baseListenPort   = 15000
 	portStride       = defaultBatchSize + 50
-	portSlotCount    = 40 // keeps local ports within 15000..22949
+	portSlotCount    = 40 // keeps local ports within 15000..26949
 )
 
 var validVMessSecurity = map[string]bool{
@@ -61,12 +61,10 @@ type node struct {
 	proto      string
 	host       string
 	port       int
-	isTLS      bool
 	isUDP      bool
 	dedupKey   string
 	outbound   map[string]any
 	rewriteURI func(label string) string
-	latencyMS  int64
 	country    string
 }
 
@@ -75,7 +73,7 @@ type config struct {
 	sourcesFile   string
 	targetSNI     string
 	allowInsecure bool
-	requireTLS    bool
+	wsOnly        bool
 	testURL       string
 	maxTest       int
 	ipinfoToken   string
@@ -88,7 +86,7 @@ func main() {
 		sourcesFile:   envStr("SOURCES_FILE", "sources.txt"),
 		targetSNI:     envStr("TARGET_SNI", defaultTargetSNI),
 		allowInsecure: envBool("ALLOW_INSECURE", true),
-		requireTLS:    envBool("REQUIRE_TLS", false),
+		wsOnly:        envBool("WS_ONLY", true),
 		testURL:       envStr("TEST_URL", defaultTestURL),
 		maxTest:       envInt("MAX_TEST", defaultMaxTest),
 		ipinfoToken:   strings.TrimSpace(os.Getenv("IPINFO_TOKEN")),
@@ -99,14 +97,17 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed to load sources from %s: %v\n", cfg.sourcesFile, err)
 		os.Exit(1)
 	}
-	fmt.Printf("Loaded %d source feeds | protocols=VLESS,VMess,Trojan | SNI=%s | allowInsecure=%v | requireTLS=%v | maxTest=%d\n",
-		len(sources), cfg.targetSNI, cfg.allowInsecure, cfg.requireTLS, cfg.maxTest)
+	fmt.Printf("Loaded %d feeds | filter=VLESS,VMess,Trojan + TLS (no Reality) | wsOnly=%v | SNI=%s | maxTest=%d (0=all)\n",
+		len(sources), cfg.wsOnly, cfg.targetSNI, cfg.maxTest)
 
+	t := time.Now()
 	rawURIs := fetchAllSources(sources)
-	fmt.Printf("Fetched %d raw URI lines (vless/vmess/trojan only)\n", len(rawURIs))
+	fmt.Printf("Fetched %d raw URI lines in %s\n", len(rawURIs), time.Since(t).Round(time.Millisecond))
 
-	nodes := parseAndDedup(rawURIs, cfg)
-	fmt.Printf("Parsed %d unique valid configs\n", len(nodes))
+	t = time.Now()
+	nodes, counts := parseAndDedup(rawURIs, cfg)
+	fmt.Printf("Parsed %d unique TLS configs (vless=%d, vmess=%d, trojan=%d) in %s\n",
+		len(nodes), counts["vless"], counts["vmess"], counts["trojan"], time.Since(t).Round(time.Millisecond))
 	if len(nodes) == 0 {
 		if err := writeOutputs(nil); err != nil {
 			fmt.Fprintf(os.Stderr, "failed writing outputs: %v\n", err)
@@ -115,20 +116,41 @@ func main() {
 		return
 	}
 
-	// Shuffle so MAX_TEST samples across all feeds instead of just the first source.
-	rand.Shuffle(len(nodes), func(i, j int) { nodes[i], nodes[j] = nodes[j], nodes[i] })
+	if cfg.maxTest > 0 {
+		rand.Shuffle(len(nodes), func(i, j int) { nodes[i], nodes[j] = nodes[j], nodes[i] })
+	}
 
-	candidates := tcpPreFilter(nodes, cfg.maxTest)
-	fmt.Printf("TCP pre-filter collected %d candidates (stopped early at MAX_TEST)\n", len(candidates))
+	t = time.Now()
+	candidates, uniqueEndpoints, aliveEndpoints := tcpPreFilter(nodes, cfg.maxTest)
+	fmt.Printf("TCP pre-filter: %d/%d unique endpoints alive -> %d candidates in %s\n",
+		aliveEndpoints, uniqueEndpoints, len(candidates), time.Since(t).Round(time.Millisecond))
 
+	if len(candidates) == 0 {
+		if err := writeOutputs(nil); err != nil {
+			fmt.Fprintf(os.Stderr, "failed writing outputs: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	t = time.Now()
 	working := testAllBatches(candidates, cfg)
-	fmt.Printf("Working configs passing HTTP 204 test: %d\n", len(working))
+	fmt.Printf("Working configs (strict HTTP 204): %d/%d in %s\n",
+		len(working), len(candidates), time.Since(t).Round(time.Millisecond))
 
 	if len(working) > 0 {
-		fmt.Printf("Resolving countries for %d working configs...\n", len(working))
+		t = time.Now()
+		fmt.Printf("Resolving country codes for %d working configs...\n", len(working))
 		resolveCountries(working, cfg.ipinfoToken)
+		fmt.Printf("Country lookup completed in %s\n", time.Since(t).Round(time.Millisecond))
 		sort.Slice(working, func(i, j int) bool {
-			return working[i].latencyMS < working[j].latencyMS
+			if working[i].country != working[j].country {
+				return working[i].country < working[j].country
+			}
+			if working[i].proto != working[j].proto {
+				return working[i].proto < working[j].proto
+			}
+			return working[i].host < working[j].host
 		})
 	}
 
@@ -136,7 +158,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed writing outputs: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Printf("Saved working.txt and working-base64.txt in %s\n", time.Since(startTime).Round(time.Millisecond))
+	fmt.Printf("Saved working.txt and working-base64.txt | total runtime: %s\n",
+		time.Since(startTime).Round(time.Millisecond))
 }
 
 func envStr(key, fallback string) string {
@@ -170,6 +193,26 @@ func envInt(key string, fallback int) int {
 	return n
 }
 
+func isValidUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		c := s[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
 func sanitizeFP(fp string) string {
 	fp = strings.ToLower(strings.TrimSpace(fp))
 	if validUTLSFingerprints[fp] {
@@ -179,7 +222,36 @@ func sanitizeFP(fp string) string {
 }
 
 func isValidHost(host string) bool {
-	return host != "" && !strings.ContainsAny(host, " \t\r\n")
+	return host != "" && !strings.ContainsAny(host, " \t\r\n/\\")
+}
+
+func normalizeWSPath(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsAny(raw, "\r\n") {
+		return ""
+	}
+	if !strings.HasPrefix(raw, "/") {
+		return "/" + raw
+	}
+	return raw
+}
+
+func resolveWSHost(wsHost, origSNI, serverHost, targetSNI string) string {
+	wsHost = strings.TrimSpace(wsHost)
+	if strings.ContainsAny(wsHost, " \t\r\n") {
+		wsHost = ""
+	}
+	if wsHost != "" {
+		return wsHost
+	}
+	origSNI = strings.TrimSpace(origSNI)
+	if origSNI != "" && !strings.ContainsAny(origSNI, " \t\r\n") && !strings.EqualFold(origSNI, targetSNI) {
+		return origSNI
+	}
+	if net.ParseIP(serverHost) == nil {
+		return serverHost
+	}
+	return ""
 }
 
 func lastLine(s, fallback string) string {
@@ -219,7 +291,7 @@ func loadSources(path string) ([]string, error) {
 
 func fetchAllSources(sources []string) []string {
 	client := &http.Client{Timeout: fetchTimeout}
-	sem := make(chan struct{}, 12)
+	sem := make(chan struct{}, 24)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var all []string
@@ -235,7 +307,7 @@ func fetchAllSources(sources []string) []string {
 			if err != nil {
 				return
 			}
-			req.Header.Set("User-Agent", "v2ray-config-tester/1.0")
+			req.Header.Set("User-Agent", "v2ray-config-tester/2.0")
 			resp, err := client.Do(req)
 			if err != nil {
 				fmt.Printf("  [skip] %s (%v)\n", rawURL, err)
@@ -312,24 +384,23 @@ func decodeBase64Flexible(s string) ([]byte, error) {
 	return base64.RawURLEncoding.DecodeString(s)
 }
 
-func parseAndDedup(lines []string, cfg config) []*node {
+func parseAndDedup(lines []string, cfg config) ([]*node, map[string]int) {
 	seen := make(map[string]bool)
+	counts := make(map[string]int)
 	var out []*node
 	for _, line := range lines {
 		n := parseNode(line, cfg)
 		if n == nil || !isValidHost(n.host) {
 			continue
 		}
-		if cfg.requireTLS && !n.isTLS {
-			continue
-		}
 		if seen[n.dedupKey] {
 			continue
 		}
 		seen[n.dedupKey] = true
+		counts[n.proto]++
 		out = append(out, n)
 	}
-	return out
+	return out, counts
 }
 
 func parseNode(raw string, cfg config) *node {
@@ -359,7 +430,7 @@ func buildTransport(netType, path, host, serviceName string) (map[string]any, bo
 		return nil, true
 	case "ws":
 		t := map[string]any{"type": "ws"}
-		cleanPath := path
+		cleanPath := normalizeWSPath(path)
 		if cleanPath != "" {
 			if parsed, err := url.Parse(cleanPath); err == nil {
 				q := parsed.Query()
@@ -387,8 +458,8 @@ func buildTransport(netType, path, host, serviceName string) (map[string]any, bo
 		return t, true
 	case "httpupgrade":
 		t := map[string]any{"type": "httpupgrade"}
-		if path != "" {
-			t["path"] = path
+		if p := normalizeWSPath(path); p != "" {
+			t["path"] = p
 		}
 		if host != "" {
 			t["host"] = host
@@ -396,8 +467,8 @@ func buildTransport(netType, path, host, serviceName string) (map[string]any, bo
 		return t, true
 	case "http", "h2":
 		t := map[string]any{"type": "http"}
-		if path != "" {
-			t["path"] = path
+		if p := normalizeWSPath(path); p != "" {
+			t["path"] = p
 		}
 		if host != "" {
 			t["host"] = []string{host}
@@ -406,21 +477,25 @@ func buildTransport(netType, path, host, serviceName string) (map[string]any, bo
 	case "quic":
 		return map[string]any{"type": "quic"}, true
 	default:
-		// Skip transports not natively supported by upstream sing-box (e.g., xhttp, mkcp).
 		return nil, false
 	}
 }
 
-func splitALPN(raw string) []string {
+func splitALPN(raw string, isWS bool) []string {
 	if raw == "" {
 		return nil
 	}
 	var out []string
 	for _, p := range strings.Split(raw, ",") {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			out = append(out, p)
+		p = strings.TrimSpace(strings.ToLower(p))
+		if p == "" {
+			continue
 		}
+		// WebSocket over TCP does not use h3.
+		if isWS && p == "h3" {
+			continue
+		}
+		out = append(out, p)
 	}
 	return out
 }
@@ -430,10 +505,10 @@ func parseVLESS(raw string, cfg config) *node {
 	if err != nil {
 		return nil
 	}
-	uuid := u.User.Username()
-	host := u.Hostname()
+	uuid := strings.TrimSpace(u.User.Username())
+	host := strings.TrimSpace(u.Hostname())
 	port, ok := parsePort(u.Port())
-	if uuid == "" || !isValidHost(host) || !ok {
+	if !isValidUUID(uuid) || !isValidHost(host) || !ok {
 		return nil
 	}
 
@@ -442,13 +517,38 @@ func parseVLESS(raw string, cfg config) *node {
 	if enc != "" && enc != "none" {
 		return nil
 	}
-	sec := strings.ToLower(q.Get("security"))
-	netType := strings.ToLower(q.Get("type"))
+
+	// Only accept standard TLS (drops non-TLS and Reality so every node uses TARGET_SNI).
+	if strings.ToLower(q.Get("security")) != "tls" {
+		return nil
+	}
+
+	netType := strings.ToLower(strings.TrimSpace(q.Get("type")))
 	if netType == "" {
 		netType = "tcp"
 	}
-	path := q.Get("path")
+	if cfg.wsOnly && netType != "ws" {
+		return nil
+	}
+
+	origSNI := q.Get("sni")
+	if origSNI == "" {
+		origSNI = q.Get("peer")
+	}
 	wsHost := q.Get("host")
+	if netType == "ws" {
+		wsHost = resolveWSHost(wsHost, origSNI, host, cfg.targetSNI)
+		if wsHost != "" {
+			q.Set("host", wsHost)
+		}
+	}
+	path := q.Get("path")
+	if netType == "ws" {
+		if norm := normalizeWSPath(path); norm != "" {
+			path = norm
+			q.Set("path", norm)
+		}
+	}
 	svcName := q.Get("serviceName")
 	if svcName == "" {
 		svcName = q.Get("service_name")
@@ -465,73 +565,46 @@ func parseVLESS(raw string, cfg config) *node {
 		"server_port": port,
 		"uuid":        uuid,
 	}
-	if flow := q.Get("flow"); flow == "xtls-rprx-vision" {
+	// xtls-rprx-vision is invalid on WebSocket.
+	if flow := q.Get("flow"); flow == "xtls-rprx-vision" && netType != "ws" {
 		ob["flow"] = flow
+	} else {
+		q.Del("flow")
 	}
 	if transport != nil {
 		ob["transport"] = transport
 	}
 
-	isTLS := false
-	fp := sanitizeFP(q.Get("fp"))
-	switch sec {
-	case "tls":
-		isTLS = true
-		sni := q.Get("sni")
-		if cfg.targetSNI != "" {
-			sni = cfg.targetSNI
-			q.Set("sni", cfg.targetSNI)
-		}
-		if cfg.allowInsecure {
-			q.Set("allowInsecure", "1")
-		}
-		tlsObj := map[string]any{
-			"enabled":  true,
-			"insecure": cfg.allowInsecure,
-		}
-		if sni != "" {
-			tlsObj["server_name"] = sni
-		}
-		if alpn := splitALPN(q.Get("alpn")); len(alpn) > 0 {
-			tlsObj["alpn"] = alpn
-		}
-		if fp != "" {
-			tlsObj["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
-		}
-		ob["tls"] = tlsObj
-	case "reality":
-		isTLS = true
-		pbk := q.Get("pbk")
-		if pbk == "" {
-			return nil
-		}
-		if fp == "" {
-			fp = "chrome"
-		}
-		tlsObj := map[string]any{
-			"enabled": true,
-			"utls":    map[string]any{"enabled": true, "fingerprint": fp},
-			"reality": map[string]any{
-				"enabled":    true,
-				"public_key": pbk,
-				"short_id":   q.Get("sid"),
-			},
-		}
-		// Keep original SNI for Reality; changing it breaks the handshake.
-		if sni := q.Get("sni"); sni != "" {
-			tlsObj["server_name"] = sni
-		}
-		ob["tls"] = tlsObj
+	sni := cfg.targetSNI
+	q.Set("sni", sni)
+	q.Del("peer")
+	if cfg.allowInsecure {
+		q.Set("allowInsecure", "1")
 	}
+
+	tlsObj := map[string]any{
+		"enabled":     true,
+		"insecure":    cfg.allowInsecure,
+		"server_name": sni,
+	}
+	if alpn := splitALPN(q.Get("alpn"), netType == "ws"); len(alpn) > 0 {
+		tlsObj["alpn"] = alpn
+		q.Set("alpn", strings.Join(alpn, ","))
+	}
+	if fp := sanitizeFP(q.Get("fp")); fp != "" {
+		tlsObj["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
+		q.Set("fp", fp)
+	}
+	ob["tls"] = tlsObj
 
 	u.RawQuery = q.Encode()
 	copied := *u
-	dedupKey := fmt.Sprintf("vless|%s|%d|%s|%s|%s|%s", strings.ToLower(host), port, uuid, sec, netType, path)
+	dedupKey := fmt.Sprintf("vless|%s|%d|%s|%s|%s|%s",
+		strings.ToLower(host), port, strings.ToLower(uuid), netType, strings.ToLower(wsHost), path)
 	return &node{
 		proto:    "vless",
 		host:     host,
 		port:     port,
-		isTLS:    isTLS,
 		isUDP:    netType == "quic",
 		dedupKey: dedupKey,
 		outbound: ob,
@@ -560,8 +633,37 @@ func parseVMess(raw string, cfg config) *node {
 	host := mapStr(m, "add")
 	port := mapInt(m, "port")
 	uuid := mapStr(m, "id")
-	if !isValidHost(host) || port < 1 || port > 65535 || uuid == "" {
+	if !isValidHost(host) || port < 1 || port > 65535 || !isValidUUID(uuid) {
 		return nil
+	}
+
+	// Only accept TLS VMess configs.
+	if !strings.EqualFold(mapStr(m, "tls"), "tls") {
+		return nil
+	}
+
+	netType := strings.ToLower(mapStr(m, "net"))
+	if netType == "" {
+		netType = "tcp"
+	}
+	if cfg.wsOnly && netType != "ws" {
+		return nil
+	}
+
+	origSNI := mapStr(m, "sni")
+	wsHost := mapStr(m, "host")
+	if netType == "ws" {
+		wsHost = resolveWSHost(wsHost, origSNI, host, cfg.targetSNI)
+		if wsHost != "" {
+			m["host"] = wsHost
+		}
+	}
+	path := mapStr(m, "path")
+	if netType == "ws" {
+		if norm := normalizeWSPath(path); norm != "" {
+			path = norm
+			m["path"] = norm
+		}
 	}
 
 	scy := strings.ToLower(mapStr(m, "scy"))
@@ -572,9 +674,7 @@ func parseVMess(raw string, cfg config) *node {
 	if aid < 0 {
 		aid = 0
 	}
-	netType := strings.ToLower(mapStr(m, "net"))
-	path := mapStr(m, "path")
-	wsHost := mapStr(m, "host")
+
 	transport, ok := buildTransport(netType, path, wsHost, path)
 	if !ok {
 		return nil
@@ -592,39 +692,38 @@ func parseVMess(raw string, cfg config) *node {
 		ob["transport"] = transport
 	}
 
-	isTLS := strings.EqualFold(mapStr(m, "tls"), "tls")
-	if isTLS {
-		sni := mapStr(m, "sni")
-		if cfg.targetSNI != "" {
-			sni = cfg.targetSNI
-			m["sni"] = cfg.targetSNI
-		}
-		tlsObj := map[string]any{
-			"enabled":  true,
-			"insecure": cfg.allowInsecure,
-		}
-		if sni != "" {
-			tlsObj["server_name"] = sni
-		}
-		if alpn := splitALPN(mapStr(m, "alpn")); len(alpn) > 0 {
-			tlsObj["alpn"] = alpn
-		}
-		if fp := sanitizeFP(mapStr(m, "fp")); fp != "" {
-			tlsObj["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
-		}
-		ob["tls"] = tlsObj
+	sni := cfg.targetSNI
+	m["tls"] = "tls"
+	m["sni"] = sni
+	m["scy"] = scy
+	m["aid"] = aid
+	m["port"] = port
+
+	tlsObj := map[string]any{
+		"enabled":     true,
+		"insecure":    cfg.allowInsecure,
+		"server_name": sni,
 	}
+	if alpn := splitALPN(mapStr(m, "alpn"), netType == "ws"); len(alpn) > 0 {
+		tlsObj["alpn"] = alpn
+		m["alpn"] = strings.Join(alpn, ",")
+	}
+	if fp := sanitizeFP(mapStr(m, "fp")); fp != "" {
+		tlsObj["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
+		m["fp"] = fp
+	}
+	ob["tls"] = tlsObj
 
 	snapshot := make(map[string]any, len(m))
 	for k, v := range m {
 		snapshot[k] = v
 	}
-	dedupKey := fmt.Sprintf("vmess|%s|%d|%s|%v|%s|%s", strings.ToLower(host), port, uuid, isTLS, netType, path)
+	dedupKey := fmt.Sprintf("vmess|%s|%d|%s|%s|%s|%s",
+		strings.ToLower(host), port, strings.ToLower(uuid), netType, strings.ToLower(wsHost), path)
 	return &node{
 		proto:    "vmess",
 		host:     host,
 		port:     port,
-		isTLS:    isTLS,
 		isUDP:    netType == "quic",
 		dedupKey: dedupKey,
 		outbound: ob,
@@ -649,20 +748,50 @@ func parseTrojan(raw string, cfg config) *node {
 		return nil
 	}
 	pass := u.User.String()
-	host := u.Hostname()
+	host := strings.TrimSpace(u.Hostname())
 	port, ok := parsePort(u.Port())
 	if pass == "" || !isValidHost(host) || !ok {
 		return nil
 	}
 
 	q := u.Query()
-	netType := strings.ToLower(q.Get("type"))
-	path := q.Get("path")
+	sec := strings.ToLower(q.Get("security"))
+	// Trojan defaults to TLS; reject explicit non-TLS or Reality.
+	if sec == "none" || sec == "reality" {
+		return nil
+	}
+
+	netType := strings.ToLower(strings.TrimSpace(q.Get("type")))
+	if netType == "" {
+		netType = "tcp"
+	}
+	if cfg.wsOnly && netType != "ws" {
+		return nil
+	}
+
+	origSNI := q.Get("sni")
+	if origSNI == "" {
+		origSNI = q.Get("peer")
+	}
 	wsHost := q.Get("host")
+	if netType == "ws" {
+		wsHost = resolveWSHost(wsHost, origSNI, host, cfg.targetSNI)
+		if wsHost != "" {
+			q.Set("host", wsHost)
+		}
+	}
+	path := q.Get("path")
+	if netType == "ws" {
+		if norm := normalizeWSPath(path); norm != "" {
+			path = norm
+			q.Set("path", norm)
+		}
+	}
 	svcName := q.Get("serviceName")
 	if svcName == "" {
 		svcName = q.Get("service_name")
 	}
+
 	transport, ok := buildTransport(netType, path, wsHost, svcName)
 	if !ok {
 		return nil
@@ -678,43 +807,36 @@ func parseTrojan(raw string, cfg config) *node {
 		ob["transport"] = transport
 	}
 
-	isTLS := !strings.EqualFold(q.Get("security"), "none")
-	if isTLS {
-		sni := q.Get("sni")
-		if sni == "" {
-			sni = q.Get("peer")
-		}
-		if cfg.targetSNI != "" {
-			sni = cfg.targetSNI
-			q.Set("sni", cfg.targetSNI)
-		}
-		if cfg.allowInsecure {
-			q.Set("allowInsecure", "1")
-		}
-		tlsObj := map[string]any{
-			"enabled":  true,
-			"insecure": cfg.allowInsecure,
-		}
-		if sni != "" {
-			tlsObj["server_name"] = sni
-		}
-		if alpn := splitALPN(q.Get("alpn")); len(alpn) > 0 {
-			tlsObj["alpn"] = alpn
-		}
-		if fp := sanitizeFP(q.Get("fp")); fp != "" {
-			tlsObj["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
-		}
-		ob["tls"] = tlsObj
+	sni := cfg.targetSNI
+	q.Set("sni", sni)
+	q.Del("peer")
+	if cfg.allowInsecure {
+		q.Set("allowInsecure", "1")
 	}
+
+	tlsObj := map[string]any{
+		"enabled":     true,
+		"insecure":    cfg.allowInsecure,
+		"server_name": sni,
+	}
+	if alpn := splitALPN(q.Get("alpn"), netType == "ws"); len(alpn) > 0 {
+		tlsObj["alpn"] = alpn
+		q.Set("alpn", strings.Join(alpn, ","))
+	}
+	if fp := sanitizeFP(q.Get("fp")); fp != "" {
+		tlsObj["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
+		q.Set("fp", fp)
+	}
+	ob["tls"] = tlsObj
 
 	u.RawQuery = q.Encode()
 	copied := *u
-	dedupKey := fmt.Sprintf("trojan|%s|%d|%s|%s|%s", strings.ToLower(host), port, pass, netType, path)
+	dedupKey := fmt.Sprintf("trojan|%s|%d|%s|%s|%s|%s",
+		strings.ToLower(host), port, pass, netType, strings.ToLower(wsHost), path)
 	return &node{
 		proto:    "trojan",
 		host:     host,
 		port:     port,
-		isTLS:    isTLS,
 		isUDP:    netType == "quic",
 		dedupKey: dedupKey,
 		outbound: ob,
@@ -764,46 +886,65 @@ func mapInt(m map[string]any, key string) int {
 	}
 }
 
-func tcpPreFilter(nodes []*node, limit int) []*node {
+// tcpPreFilter dials each unique TCP host:port once, massively speeding up shared CDN endpoints.
+func tcpPreFilter(nodes []*node, limit int) ([]*node, int, int) {
+	var out []*node
+	byAddr := make(map[string][]*node)
+	var addrs []string
+
+	for _, n := range nodes {
+		if n.isUDP {
+			out = append(out, n)
+			continue
+		}
+		addr := net.JoinHostPort(strings.ToLower(n.host), strconv.Itoa(n.port))
+		if _, exists := byAddr[addr]; !exists {
+			addrs = append(addrs, addr)
+		}
+		byAddr[addr] = append(byAddr[addr], n)
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	jobs := make(chan *node)
+	jobs := make(chan string)
 	go func() {
 		defer close(jobs)
-		for _, n := range nodes {
+		for _, addr := range addrs {
 			select {
 			case <-ctx.Done():
 				return
-			case jobs <- n:
+			case jobs <- addr:
 			}
 		}
 	}()
 
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	var out []*node
+	var aliveCount atomic.Int64
 	dialer := net.Dialer{Timeout: tcpTimeout}
 
-	for i := 0; i < 350; i++ {
+	for i := 0; i < 400; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for item := range jobs {
+			for addr := range jobs {
 				if ctx.Err() != nil {
 					return
 				}
-				if !item.isUDP {
-					conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(item.host, strconv.Itoa(item.port)))
-					if err != nil {
-						continue
-					}
-					conn.Close()
+				conn, err := dialer.DialContext(ctx, "tcp", addr)
+				if err != nil {
+					continue
 				}
+				conn.Close()
+				aliveCount.Add(1)
+
+				group := byAddr[addr]
 				mu.Lock()
 				if limit <= 0 || len(out) < limit {
-					out = append(out, item)
+					out = append(out, group...)
 					if limit > 0 && len(out) >= limit {
+						out = out[:limit]
 						cancel()
 					}
 				}
@@ -812,7 +953,7 @@ func tcpPreFilter(nodes []*node, limit int) []*node {
 		}()
 	}
 	wg.Wait()
-	return out
+	return out, len(addrs), int(aliveCount.Load())
 }
 
 func testAllBatches(nodes []*node, cfg config) []*node {
@@ -882,7 +1023,6 @@ func execValidatedGroup(batchIdx, totalBatches int, items []*node, portStart int
 		return passed
 	}
 	fmt.Printf("  [batch %d/%d] runtime start failed (%d nodes): %s\n", batchIdx+1, totalBatches, len(items), errMsg)
-	// Avoid slow recursive cascades: split at most twice (150 -> 75 -> 37).
 	if len(items) <= 25 || depth >= 2 {
 		return nil
 	}
@@ -1014,7 +1154,6 @@ func runSingBoxGroup(items []*node, portStart int, cfg config) ([]*node, bool, s
 		return nil, false, err.Error()
 	}
 
-	// Closing `exited` allows safe non-blocking checks in both the readiness loop and defer.
 	exited := make(chan struct{})
 	var waitErr error
 	go func() {
@@ -1031,7 +1170,7 @@ func runSingBoxGroup(items []*node, portStart int, cfg config) ([]*node, bool, s
 	firstAddr := fmt.Sprintf("127.0.0.1:%d", portStart)
 	lastAddr := fmt.Sprintf("127.0.0.1:%d", portStart+len(items)-1)
 	ready := false
-	deadline := time.Now().Add(6 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
 		case <-exited:
@@ -1042,21 +1181,21 @@ func runSingBoxGroup(items []*node, portStart int, cfg config) ([]*node, bool, s
 			return nil, false, lastLine(stderr.String(), fallback)
 		default:
 		}
-		c1, err1 := net.DialTimeout("tcp", firstAddr, 100*time.Millisecond)
+		c1, err1 := net.DialTimeout("tcp", firstAddr, 80*time.Millisecond)
 		if err1 == nil {
 			c1.Close()
 			if firstAddr == lastAddr {
 				ready = true
 				break
 			}
-			c2, err2 := net.DialTimeout("tcp", lastAddr, 100*time.Millisecond)
+			c2, err2 := net.DialTimeout("tcp", lastAddr, 80*time.Millisecond)
 			if err2 == nil {
 				c2.Close()
 				ready = true
 				break
 			}
 		}
-		time.Sleep(60 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 	}
 	if !ready {
 		return nil, false, "timed out waiting for local listener ports"
@@ -1069,11 +1208,9 @@ func runSingBoxGroup(items []*node, portStart int, cfg config) ([]*node, bool, s
 		wg.Add(1)
 		go func(idx int, n *node) {
 			defer wg.Done()
-			latency, ok := checkHTTP204(portStart+idx, cfg.testURL)
-			if !ok {
+			if !checkConfigWorks(portStart+idx, cfg.testURL) {
 				return
 			}
-			n.latencyMS = latency
 			mu.Lock()
 			passed = append(passed, n)
 			mu.Unlock()
@@ -1083,10 +1220,11 @@ func runSingBoxGroup(items []*node, portStart int, cfg config) ([]*node, bool, s
 	return passed, true, ""
 }
 
-func checkHTTP204(localPort int, testURL string) (int64, bool) {
+// checkConfigWorks performs a strict HTTP 204 pass/fail check with no ping or latency measurement.
+func checkConfigWorks(localPort int, testURL string) bool {
 	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", localPort))
 	if err != nil {
-		return 0, false
+		return false
 	}
 	tr := &http.Transport{
 		Proxy:             http.ProxyURL(proxyURL),
@@ -1095,6 +1233,9 @@ func checkHTTP204(localPort int, testURL string) (int64, bool) {
 	client := &http.Client{
 		Transport: tr,
 		Timeout:   proxyTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 	defer tr.CloseIdleConnections()
 
@@ -1102,19 +1243,14 @@ func checkHTTP204(localPort int, testURL string) (int64, bool) {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, testURL, nil)
 	if err != nil {
-		return 0, false
+		return false
 	}
-	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, false
+		return false
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
-		return 0, false
-	}
-	return time.Since(start).Milliseconds(), true
+	resp.Body.Close()
+	return resp.StatusCode == http.StatusNoContent
 }
 
 func resolveCountries(nodes []*node, ipinfoToken string) {
@@ -1187,7 +1323,6 @@ func resolveCountries(nodes []*node, ipinfoToken string) {
 		pendingBatch = ips
 	}
 
-	// Fallback or no-token path: 100 IPs per request via ip-api.com batch endpoint.
 	for i := 0; i < len(pendingBatch); i += 100 {
 		end := i + 100
 		if end > len(pendingBatch) {
@@ -1282,12 +1417,14 @@ func lookupIPAPIBatch(client *http.Client, ips []string) map[string]string {
 
 func writeOutputs(nodes []*node) error {
 	lines := make([]string, 0, len(nodes))
+	counts := make(map[string]int)
 	for _, n := range nodes {
 		cc := n.country
 		if cc == "" {
 			cc = "UN"
 		}
-		label := fmt.Sprintf("%s %s %dms", cc, strings.ToUpper(n.proto), n.latencyMS)
+		counts[cc]++
+		label := fmt.Sprintf("%s %s %02d", cc, strings.ToUpper(n.proto), counts[cc])
 		lines = append(lines, n.rewriteURI(label))
 	}
 	plain := strings.Join(lines, "\n")
