@@ -19,7 +19,7 @@ https://raw.githubusercontent.com/Mahdi0024/ProxyCollector/master/sub/proxies.tx
 https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt
 https://raw.githubusercontent.com/EEvanescence/4Diana/main/AllConfigsSub.txt
 https://raw.githubusercontent.com/wuqb2i4f/xray-config-toolkit/main/output/base64/mix-uri
-https://github.com/Argh94/Proxy-List/raw/refs/heads/main/All_Config.txt
+https://github.com/Argh94/Proxy-List/raw/main/All_Config.txt
 https://github.com/MhdiTaheri/V2rayCollector_Py/raw/refs/heads/main/sub/Mix/mix.txt
 https://raw.githubusercontent.com/awesome-vpn/awesome-vpn/master/all
 https://github.com/Mr-Meshky/vify/raw/refs/heads/main/configs/vless.txt
