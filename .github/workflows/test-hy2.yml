@@ -2,7 +2,7 @@ name: Test Hysteria2 TLS Configs
 
 on:
   schedule:
-    - cron: "15 */6 * * *" # staggered away from test-v2ray.yml (change to "30 */2 * * *" for 2h runs)
+    - cron: "15 */6 * * *"
   workflow_dispatch:
 
 permissions:
@@ -23,24 +23,23 @@ jobs:
           go-version: "stable"
           cache: false
 
-      - name: Install sing-box
-        env:
-          SINGBOX_VERSION: "1.14.13"
+      - name: Install official Hysteria 2 core
         run: |
-          curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/sing-box-${SINGBOX_VERSION}-linux-amd64.tar.gz" -o sing-box.tar.gz
-          tar -xzf sing-box.tar.gz
-          sudo mv "sing-box-${SINGBOX_VERSION}-linux-amd64/sing-box" /usr/local/bin/sing-box
-          sudo chmod +x /usr/local/bin/sing-box
-          rm -rf sing-box.tar.gz "sing-box-${SINGBOX_VERSION}-linux-amd64"
-          sing-box version
+          curl -fsSL "https://github.com/apernet/hysteria/releases/latest/download/hysteria-linux-amd64" -o hysteria
+          chmod +x hysteria
+          sudo mv hysteria /usr/local/bin/hysteria
+          hysteria version
 
-      - name: Convert HY2 domains to IP, enforce TLS SNI spoofing, verify YouTube, and save
+      - name: Test HY2 configs via official Hysteria 2 core and save TLS-spoofed URIs
         env:
           IPINFO_TOKEN: ${{ secrets.IPINFO_TOKEN }}
+          HY2_BIN: "hysteria"
           SOURCES_FILE: "sources.txt"
           OUT_FILE: "hy2/hy2-working.txt"
           OUT_B64_FILE: "hy2/hy2-working-base64.txt"
           STATE_FILE: "hy2/hy2-state.json"
+          CONCURRENCY: "25"
+          RETRY_CONCURRENCY: "10"
           RESOLVE_TO_IP: "true"
           TARGET_SNI: "youtube.com"
           TEST_TARGET_SNI: "true"
@@ -59,16 +58,24 @@ jobs:
           go run hy2/hy2_tester.go
 
       - name: Commit updated HY2 subscription files
+        env:
+          OUT_FILE: "hy2/hy2-working.txt"
+          OUT_B64_FILE: "hy2/hy2-working-base64.txt"
+          STATE_FILE: "hy2/hy2-state.json"
         run: |
-          if [ ! -s hy2/hy2-working.txt ]; then
-            echo "hy2/hy2-working.txt is empty — keeping previous files"
+          if [ ! -s "${OUT_FILE}" ]; then
+            echo "::warning::${OUT_FILE} is empty — keeping previous committed file. Check the [sample] logs above."
             exit 0
           fi
+          echo "Lines written to ${OUT_FILE}: $(wc -l < "${OUT_FILE}")"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add hy2/hy2-working.txt hy2/hy2-working-base64.txt hy2/hy2-state.json
-          if ! git diff --staged --quiet; then
+          git add "${OUT_FILE}" "${OUT_B64_FILE}" "${STATE_FILE}"
+          if git diff --staged --quiet; then
+            echo "No changes to ${OUT_FILE} / ${STATE_FILE} compared to last commit."
+          else
             git commit -m "Update working HY2-TLS configs ($(date -u '+%Y-%m-%d %H:%M UTC'))"
             git pull --rebase origin "${GITHUB_REF_NAME}"
             git push origin "HEAD:${GITHUB_REF_NAME}"
+            git log -1 --stat
           fi
