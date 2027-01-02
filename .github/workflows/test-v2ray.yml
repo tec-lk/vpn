@@ -8,10 +8,14 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: v2ray-update-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   test-and-publish-v2ray:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -41,7 +45,7 @@ jobs:
           rm -rf /tmp/sb
           sing-box version
 
-      - name: Build and test V2Ray TLS configs (all ports, allowInsecure enabled)
+      - name: Build and test V2Ray TLS configs
         env:
           IPINFO_TOKEN: ${{ secrets.IPINFO_TOKEN }}
           SING_BOX_BIN: "sing-box"
@@ -49,8 +53,8 @@ jobs:
           OUT_FILE: "v2ray-working.txt"
           OUT_B64_FILE: "v2ray-working-base64.txt"
           STATE_FILE: "working-state.json"
-          CONCURRENCY: "40"
-          RETRY_CONCURRENCY: "15"
+          CONCURRENCY: "60"
+          RETRY_CONCURRENCY: "20"
           ONLY_PORT: "0"
           RESOLVE_TO_IP: "true"
           TARGET_SNI: "youtube.com"
@@ -58,13 +62,16 @@ jobs:
           ALLOW_INSECURE: "true"
           MAX_MISSES: "3"
           KEEP_GRACE_IN_OUTPUT: "true"
-          MAX_TEST: "0"
-          TCP_TIMEOUT_SEC: "2"
-          PROXY_TIMEOUT_SEC: "6"
-          RETRY_TIMEOUT_SEC: "10"
+          MAX_TEST: "1200"
+          TARGET_WORKING: "450"
+          MAX_SAVED: "300"
+          MAX_PER_COUNTRY: "30"
+          TCP_TIMEOUT_SEC: "1"
+          PROXY_TIMEOUT_SEC: "4"
+          RETRY_TIMEOUT_SEC: "6"
           CHECK_YOUTUBE: "true"
           YT_TEST_URL: "https://www.youtube.com/generate_204"
-          YT_TIMEOUT_SEC: "6"
+          YT_TIMEOUT_SEC: "4"
           TEST_URL: "http://cp.cloudflare.com/generate_204"
         run: |
           ulimit -n 65536 || true
@@ -82,6 +89,16 @@ jobs:
             exit 0
           fi
           echo "Lines written to ${OUT_FILE}: $(wc -l < "${OUT_FILE}")"
+
+          mkdir -p /tmp/v2ray_out
+          cp "${OUT_FILE}" "${OUT_B64_FILE}" "${STATE_FILE}" /tmp/v2ray_out/
+
+          git fetch origin "${GITHUB_REF_NAME}"
+          git reset --hard "origin/${GITHUB_REF_NAME}"
+
+          mv /tmp/v2ray_out/* .
+          rm -rf /tmp/v2ray_out
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add "${OUT_FILE}" "${OUT_B64_FILE}" "${STATE_FILE}"
@@ -89,7 +106,6 @@ jobs:
             echo "No changes to ${OUT_FILE} / ${STATE_FILE} compared to last commit."
           else
             git commit -m "Update working V2Ray TLS configs ($(date -u '+%Y-%m-%d %H:%M UTC'))"
-            git pull --rebase origin "${GITHUB_REF_NAME}"
             git push origin "HEAD:${GITHUB_REF_NAME}"
             git log -1 --stat
           fi
