@@ -15,7 +15,7 @@ concurrency:
 jobs:
   test-and-publish-v2ray:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -72,11 +72,11 @@ jobs:
           TEST_TARGET_SNI: "true"
           ALLOW_INSECURE: "true"
           MAX_MISSES: "3"
-          KEEP_GRACE_IN_OUTPUT: "true"
+          KEEP_GRACE_IN_OUTPUT: "false"
           MAX_TEST: "1200"
-          TARGET_WORKING: "450"
-          MAX_SAVED: "300"
-          MAX_PER_COUNTRY: "30"
+          TARGET_WORKING: "0"
+          MAX_SAVED: "0"
+          MAX_PER_COUNTRY: "0"
           TCP_TIMEOUT_SEC: "1"
           PROXY_TIMEOUT_SEC: "4"
           RETRY_TIMEOUT_SEC: "6"
@@ -86,6 +86,11 @@ jobs:
           TEST_URL: "http://cp.cloudflare.com/generate_204"
         run: |
           ulimit -n 65536 || true
+          # one-time import of the old list (skipped after working.txt is deleted)
+          if [ -f working.txt ]; then
+            echo >> "${OUT_FILE}"
+            cat working.txt >> "${OUT_FILE}"
+          fi
           go build -o /tmp/v2ray_tester tester.go
           /tmp/v2ray_tester
 
@@ -113,6 +118,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add "${OUT_FILE}" "${OUT_B64_FILE}" "${STATE_FILE}"
+          git rm -q --ignore-unmatch working.txt working-base64.txt
           if git diff --staged --quiet; then
             echo "No changes to ${OUT_FILE} / ${STATE_FILE} compared to last commit."
           else
