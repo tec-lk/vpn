@@ -1,21 +1,23 @@
 # Dedicated Hysteria 2 feeds
 https://raw.githubusercontent.com/morpheusadam/v2ray-config/main/subs/bundles/hysteria2.txt
 https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/hysteria2.txt
-https://raw.githubusercontent.com/nyeinkokoaung404/V2ray-Configs/main/Splitted-By-Protocol/hysteria2.txt
-https://raw.githubusercontent.com/Diversan313/apex-parser/main/subs/other/protocols/hysteria2/alive_plain_hysteria2.txt
-https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/protocols/hysteria2.txt
+https://raw.githubusercontent.com/10ium/V2ray-Config/main/Splitted-By-Protocol/hysteria2.txt
+https://raw.githubusercontent.com/Subzio/subzio/main/HYSTERIA2.txt
+https://raw.githubusercontent.com/itsyebekhe/PSG/main/lite/subscriptions/xray/normal/hy2
+https://raw.githubusercontent.com/Joker-funland/V2ray-configs/main/hysteria2.txt
+https://raw.githubusercontent.com/Surfboardv2ray/TGParse/main/python/hysteria2
+https://raw.githubusercontent.com/ndsphonemy/proxy-sub/main/hys-tuic.txt
+https://raw.githubusercontent.com/bamdad23/JavidnamanIran/refs/heads/main/WS%2BHysteria2
+https://raw.githubusercontent.com/Subzio/subzio/main/WHITE_LIST_PROXY_COLLECTION.txt
 
-# Mixed feeds (script filters strictly to hysteria2:// and hy2://)
-https://raw.githubusercontent.com/morpheusadam/v2ray-config/main/subs/bundles/verified.txt
-https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/verified/configs_base64.txt
-https://github.com/Au1rxx/free-vpn-subscriptions/raw/main/output/v2ray-base64.txt
-https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/v2ray/all_sub.txt
+# Large mixed feeds (hy2_tester extracts only hysteria2:// and hy2://)
+https://raw.githubusercontent.com/morpheusadam/v2ray-config/main/subs/bundles/all.txt
+https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/all/configs.txt
+https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/all_configs.txt
 https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/All_Configs_Sub.txt
-https://raw.githubusercontent.com/4n0nymou3/multi-proxy-config-fetcher/refs/heads/main/configs/proxy_configs.txt
-https://raw.githubusercontent.com/MrAbolfazlNorouzi/iran-configs/refs/heads/main/configs/working-configs.txt
-https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub1.txt
-https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub2.txt
-https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub3.txt
-https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub4.txt
-https://raw.githubusercontent.com/aiboboxx/v2rayfree/main/v2
-https://raw.githubusercontent.com/ermaozi/get_subscribe/main/subscribe/v2ray.txt
+https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output/all-verified/v2ray-base64-0001.txt
+https://raw.githubusercontent.com/sakha1370/OpenRay/refs/heads/main/output/all_valid_proxies.txt
+https://raw.githubusercontent.com/barry-far/V2ray-config/main/All_Configs_Sub.txt
+https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/v2ray/all_sub.txt
+https://raw.githubusercontent.com/miladtahanian/V2RayCFGDumper/refs/heads/main/sub.txt
+https://raw.githubusercontent.com/ndsphonemy/proxy-sub/main/all.txt
