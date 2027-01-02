@@ -65,7 +65,7 @@ type node struct {
 	proto, host, id, encryption, security, transport string
 	headerType, hostHeader, path, serviceName        string
 	grpcMode, flow, fp, testSNI, lastOK              string
-	country, dedupKey, exitCC                        string
+	country, dedupKey                                string
 	port, alterID, prevMisses, misses                int
 	latencyMs                                        int64
 	alpn                                             []string
@@ -450,15 +450,7 @@ func applyCapsAndResolveCountries(working, grace []*node, cfg config) ([]*node, 
 		}
 	}
 
-	// the country seen through the proxy wins over any IP database guess for the server address
-	verified := 0
-	for _, n := range pool {
-		if n.exitCC != "" {
-			n.country = n.exitCC
-			verified++
-		}
-	}
-	fmt.Printf("  [exit check] verified=%d of %d nodes\n", verified, len(pool))
+	markSriLanka(pool)
 
 	perCC := make(map[string]int)
 	var stateNodes, outputNodes []*node
@@ -484,6 +476,42 @@ func applyCapsAndResolveCountries(working, grace []*node, cfg config) ([]*node, 
 		}
 	}
 	return outputNodes, stateNodes, droppedCap
+}
+
+// label a node LK if ip-api places it in Sri Lanka, even when another service disagrees
+func markSriLanka(nodes []*node) {
+	byIP := make(map[string][]*node)
+	var ips []string
+	for _, n := range nodes {
+		if net.ParseIP(n.host) == nil {
+			continue
+		}
+		if _, ok := byIP[n.host]; !ok {
+			ips = append(ips, n.host)
+		}
+		byIP[n.host] = append(byIP[n.host], n)
+	}
+	client := &http.Client{Timeout: 8 * time.Second}
+	stats := &countryStats{}
+	checked, found := 0, 0
+	for i := 0; i < len(ips); i += 100 {
+		if i > 0 {
+			time.Sleep(4 * time.Second)
+		}
+		for ip, cc := range lookupIPAPIBatch(client, ips[i:min(i+100, len(ips))], stats) {
+			checked++
+			if cc == "LK" {
+				for _, n := range byIP[ip] {
+					n.country = "LK"
+					found++
+				}
+			}
+		}
+	}
+	fmt.Printf("  [LK check] checked=%d/%d IPs | LK nodes=%d\n", checked, len(ips), found)
+	for _, s := range stats.snapshot() {
+		fmt.Printf("  [LK check err] %s\n", s)
+	}
 }
 
 func sortNodes(nodes []*node) {
@@ -1522,8 +1550,6 @@ func testSingleNode(n *node, localPort int, cfg config, tcpTO, to time.Duration,
 	}
 	baseStats.passedBase.Add(1)
 
-	n.exitCC = exitCountry(client, cfg.ytTimeout)
-
 	if !cfg.checkYouTube {
 		return lat, true
 	}
@@ -1553,34 +1579,6 @@ func testSingleNode(n *node, localPort int, cfg config, tcpTO, to time.Duration,
 		return 0, false
 	}
 	return lat, true
-}
-
-// exitCountry asks Cloudflare, through the proxy, which country the request came from
-func exitCountry(client *http.Client, timeout time.Duration) string {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.cloudflare.com/cdn-cgi/trace", nil)
-	if err != nil {
-		return ""
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return ""
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return ""
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if err != nil {
-		return ""
-	}
-	for _, line := range strings.Split(string(body), "\n") {
-		if cc, ok := strings.CutPrefix(strings.TrimSpace(line), "loc="); ok && len(cc) == 2 && cc != "XX" && cc != "T1" {
-			return cc
-		}
-	}
-	return ""
 }
 
 func resolveCountries(nodes []*node, token string) {
