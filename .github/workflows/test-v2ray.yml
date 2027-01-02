@@ -9,9 +9,9 @@ permissions:
   contents: write
 
 jobs:
-  test-and-publish:
+  test-and-publish-v2ray:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -23,49 +23,73 @@ jobs:
           go-version: "stable"
           cache: false
 
-      - name: Install sing-box
-        env:
-          SINGBOX_VERSION: "1.14.12"
+      - name: Install latest sing-box core
         run: |
-          curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/sing-box-${SINGBOX_VERSION}-linux-amd64.tar.gz" -o sing-box.tar.gz
-          tar -xzf sing-box.tar.gz
-          sudo mv "sing-box-${SINGBOX_VERSION}-linux-amd64/sing-box" /usr/local/bin/sing-box
-          sudo chmod +x /usr/local/bin/sing-box
-          rm -rf sing-box.tar.gz "sing-box-${SINGBOX_VERSION}-linux-amd64"
+          SB_URL=$(curl -fsSL "https://api.github.com/repos/SagerNet/sing-box/releases/latest" \
+            | jq -r '.assets[] | select(.name | test("linux-amd64\\.tar\\.gz$")) | .browser_download_url' \
+            | head -n 1)
+          if [ -z "${SB_URL}" ]; then
+            echo "::error::Could not resolve sing-box linux-amd64 release URL"
+            exit 1
+          fi
+          rm -rf /tmp/sb && mkdir -p /tmp/sb
+          curl -fsSL "${SB_URL}" -o /tmp/sb/sing-box.tar.gz
+          tar -xzf /tmp/sb/sing-box.tar.gz -C /tmp/sb
+          SB_BIN=$(find /tmp/sb -type f -name sing-box | head -n 1)
+          chmod +x "${SB_BIN}"
+          sudo mv "${SB_BIN}" /usr/local/bin/sing-box
+          rm -rf /tmp/sb
           sing-box version
 
-      - name: Recheck old configs, fetch new TLS feeds, verify YouTube, and save working configs
+      - name: Build and test V2Ray TLS configs (all ports, allowInsecure enabled)
         env:
           IPINFO_TOKEN: ${{ secrets.IPINFO_TOKEN }}
-          PREV_FILE: "working.txt"
+          SING_BOX_BIN: "sing-box"
+          SOURCES_FILE: "sources.txt"
+          OUT_FILE: "v2ray-working.txt"
+          OUT_B64_FILE: "v2ray-working-base64.txt"
+          STATE_FILE: "working-state.json"
+          CONCURRENCY: "40"
+          RETRY_CONCURRENCY: "15"
+          ONLY_PORT: "0"
+          RESOLVE_TO_IP: "true"
           TARGET_SNI: "youtube.com"
           TEST_TARGET_SNI: "true"
           ALLOW_INSECURE: "true"
-          WS_ONLY: "false"
-          ALLOW_TROJAN: "true"
-          RETRY_TROJAN: "false"
+          MAX_MISSES: "3"
+          KEEP_GRACE_IN_OUTPUT: "true"
           MAX_TEST: "0"
-          PROXY_TIMEOUT_SEC: "5"
-          RETRY_TIMEOUT_SEC: "8"
+          TCP_TIMEOUT_SEC: "2"
+          PROXY_TIMEOUT_SEC: "6"
+          RETRY_TIMEOUT_SEC: "10"
           CHECK_YOUTUBE: "true"
           YT_TEST_URL: "https://www.youtube.com/generate_204"
           YT_TIMEOUT_SEC: "6"
           TEST_URL: "http://cp.cloudflare.com/generate_204"
         run: |
           ulimit -n 65536 || true
-          go run tester.go
+          go build -o /tmp/v2ray_tester tester.go
+          /tmp/v2ray_tester
 
-      - name: Commit updated subscription files
+      - name: Commit updated V2Ray subscription files
+        env:
+          OUT_FILE: "v2ray-working.txt"
+          OUT_B64_FILE: "v2ray-working-base64.txt"
+          STATE_FILE: "working-state.json"
         run: |
-          if [ ! -s working.txt ]; then
-            echo "working.txt is empty — keeping previous subscription files"
+          if [ ! -s "${OUT_FILE}" ]; then
+            echo "::warning::${OUT_FILE} is empty — keeping previous committed file. Check the [sample] logs above."
             exit 0
           fi
+          echo "Lines written to ${OUT_FILE}: $(wc -l < "${OUT_FILE}")"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add working.txt working-base64.txt
-          if ! git diff --staged --quiet; then
-            git commit -m "Update working V2Ray configs ($(date -u '+%Y-%m-%d %H:%M UTC'))"
+          git add "${OUT_FILE}" "${OUT_B64_FILE}" "${STATE_FILE}"
+          if git diff --staged --quiet; then
+            echo "No changes to ${OUT_FILE} / ${STATE_FILE} compared to last commit."
+          else
+            git commit -m "Update working V2Ray TLS configs ($(date -u '+%Y-%m-%d %H:%M UTC'))"
             git pull --rebase origin "${GITHUB_REF_NAME}"
             git push origin "HEAD:${GITHUB_REF_NAME}"
+            git log -1 --stat
           fi
