@@ -450,6 +450,8 @@ func applyCapsAndResolveCountries(working, grace []*node, cfg config) ([]*node, 
 		}
 	}
 
+	markSriLanka(pool)
+
 	perCC := make(map[string]int)
 	var stateNodes, outputNodes []*node
 	for _, n := range pool {
@@ -474,6 +476,42 @@ func applyCapsAndResolveCountries(working, grace []*node, cfg config) ([]*node, 
 		}
 	}
 	return outputNodes, stateNodes, droppedCap
+}
+
+// label a node LK if ip-api places it in Sri Lanka, even when another service disagrees
+func markSriLanka(nodes []*node) {
+	byIP := make(map[string][]*node)
+	var ips []string
+	for _, n := range nodes {
+		if net.ParseIP(n.host) == nil {
+			continue
+		}
+		if _, ok := byIP[n.host]; !ok {
+			ips = append(ips, n.host)
+		}
+		byIP[n.host] = append(byIP[n.host], n)
+	}
+	client := &http.Client{Timeout: 8 * time.Second}
+	stats := &countryStats{}
+	checked, found := 0, 0
+	for i := 0; i < len(ips); i += 100 {
+		if i > 0 {
+			time.Sleep(4 * time.Second)
+		}
+		for ip, cc := range lookupIPAPIBatch(client, ips[i:min(i+100, len(ips))], stats) {
+			checked++
+			if cc == "LK" {
+				for _, n := range byIP[ip] {
+					n.country = "LK"
+					found++
+				}
+			}
+		}
+	}
+	fmt.Printf("  [LK check] checked=%d/%d IPs | LK nodes=%d\n", checked, len(ips), found)
+	for _, s := range stats.snapshot() {
+		fmt.Printf("  [LK check err] %s\n", s)
+	}
 }
 
 func sortNodes(nodes []*node) {
