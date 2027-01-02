@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "0 */2 * * *"
   workflow_dispatch:
+    inputs:
+      recover:
+        description: "Retest all old servers from history"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -20,6 +25,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v7
@@ -90,6 +97,16 @@ jobs:
           if [ -f working.txt ]; then
             echo >> "${OUT_FILE}"
             cat working.txt >> "${OUT_FILE}"
+          fi
+          if [ "${{ inputs.recover }}" = "true" ]; then
+            echo >> "${OUT_FILE}"
+            for f in working.txt v2ray-working.txt; do
+              for c in $(git log --format=%h -- "$f"); do
+                git show "$c:$f" 2>/dev/null || true
+                echo
+              done
+            done | sort -u > /tmp/history.txt
+            cat /tmp/history.txt >> "${OUT_FILE}"
           fi
           go build -o /tmp/v2ray_tester tester.go
           /tmp/v2ray_tester
