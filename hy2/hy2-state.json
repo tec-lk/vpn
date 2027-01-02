@@ -1,275 +1,79 @@
 [
   {
-    "uri": "hysteria2://b652305a-0c63-4527-8cb3-0ea582076124@86.106.119.23:2443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#AT%20HY2-TLS%2001",
-    "country": "AT",
-    "misses": 1,
-    "last_ok": "2027-01-02T07:43:54Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
     "uri": "hysteria2://633bc3be486b646190661ac2387c150a@152.67.115.203:443/?alpn=h3\u0026insecure=1\u0026obfs=salamander\u0026obfs-password=850a3fb1cd33a28f12d837578ae1a2e7\u0026sni=youtube.com#AU%20HY2-TLS-OBFS%2001",
     "country": "AU",
     "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
+    "last_ok": "2027-01-02T08:18:01Z",
+    "last_check": "2027-01-02T08:18:01Z"
   },
   {
-    "uri": "hysteria2://84a506ca5aca505696a454d828420b3f@140.238.213.114:50160/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#CH%20HY2-TLS%2001",
-    "country": "CH",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://VpnjEY@179.61.138.145:36264/?alpn=h3\u0026insecure=1\u0026obfs=salamander\u0026obfs-password=Telegram%40vpnjey\u0026sni=youtube.com#DE%20HY2-TLS-OBFS%2001",
-    "country": "DE",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://5wnfo81jw35128k0@31.76.27.151:48295/?alpn=h3\u0026insecure=1\u0026obfs=salamander\u0026obfs-password=141bykif4148rtll\u0026sni=youtube.com#DE%20HY2-TLS-OBFS%2002",
-    "country": "DE",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://f50c6965-df53-46fb-8015-bb7633af6835@45.132.245.195:57733/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#DE%20HY2-TLS%2003",
-    "country": "DE",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://2fdf0aa3-2133-471b-a20e-c1abcf3fee74@31.76.19.245:24446/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#FI%20HY2-TLS%2001",
+    "uri": "hysteria2://8e45bf00-1479-42fc-93b4-2afea7940557@95.85.251.241:443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#FI%20HY2-TLS%2001",
     "country": "FI",
     "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://8e45bf00-1479-42fc-93b4-2afea7940557@95.85.251.241:443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#FI%20HY2-TLS%2002",
-    "country": "FI",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://b652305a-0c63-4527-8cb3-0ea582076124@23.81.37.216:2443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#GB%20HY2-TLS%2001",
-    "country": "GB",
-    "misses": 1,
-    "last_ok": "2027-01-02T07:43:54Z",
-    "last_check": "2027-01-02T07:58:37Z"
+    "last_ok": "2027-01-02T08:18:01Z",
+    "last_check": "2027-01-02T08:18:01Z"
   },
   {
     "uri": "hysteria2://H7mP2xY9kJ4nQ8wR5tF6vB3z@192.253.229.199:443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#HK%20HY2-TLS%2001",
     "country": "HK",
     "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
+    "last_ok": "2027-01-02T08:18:01Z",
+    "last_check": "2027-01-02T08:18:01Z"
   },
   {
     "uri": "hysteria2://H7mP2xY9kJ4nQ8wR5tF6vB3z@202.146.222.29:443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#HK%20HY2-TLS%2002",
     "country": "HK",
     "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
+    "last_ok": "2027-01-02T08:18:01Z",
+    "last_check": "2027-01-02T08:18:01Z"
   },
   {
     "uri": "hysteria2://H7mP2xY9kJ4nQ8wR5tF6vB3z@202.146.222.54:443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#HK%20HY2-TLS%2003",
     "country": "HK",
     "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
+    "last_ok": "2027-01-02T08:18:01Z",
+    "last_check": "2027-01-02T08:18:01Z"
   },
   {
-    "uri": "hysteria2://b0917015b656b3dd2286b5633af0c5c1@31.57.248.176:50160/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#HK%20HY2-TLS%2004",
-    "country": "HK",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://b652305a-0c63-4527-8cb3-0ea582076124@172.235.244.154:2443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#ID%20HY2-TLS%2001",
-    "country": "ID",
-    "misses": 1,
-    "last_ok": "2027-01-02T07:43:54Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://f25f19f29ce3fb53a35bf1b35b452a43@129.159.156.109:50160/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#IL%20HY2-TLS%2001",
-    "country": "IL",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://oGV1YVfn2ukvQw9C@82.24.154.22:26516/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#IT%20HY2-TLS%2001",
-    "country": "IT",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://vn6ur865fuguzrhm@156.231.116.252:10646/?alpn=h3\u0026insecure=1\u0026obfs=salamander\u0026obfs-password=bstvav34c52yyiry\u0026sni=youtube.com#JP%20HY2-TLS-OBFS%2001",
+    "uri": "hysteria2://usqmqUKJFIlCmvkCNSY64L3k@8.209.247.109:443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#JP%20HY2-TLS%2001",
     "country": "JP",
     "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://oracle_hy2_pass_2026@129.225.181.46:8443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#JP%20HY2-TLS%2002",
-    "country": "JP",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://usqmqUKJFIlCmvkCNSY64L3k@8.209.247.109:443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#JP%20HY2-TLS%2003",
-    "country": "JP",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://ytH68qMBjuAqCoht@82.41.188.213:26023/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#KR%20HY2-TLS%2001",
-    "country": "KR",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://b652305a-0c63-4527-8cb3-0ea582076124@103.97.91.17:2443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#NG%20HY2-TLS%2001",
-    "country": "NG",
-    "misses": 1,
-    "last_ok": "2027-01-02T07:43:54Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://HowdyHysteria2023w0W@51.15.19.206:8443/?alpn=h3\u0026insecure=1\u0026obfs=salamander\u0026obfs-password=HysteriaHowdy\u0026sni=youtube.com#NL%20HY2-TLS-OBFS%2001",
-    "country": "NL",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://04920673-035c-410d-94e4-5b1469d3fb6f@171.22.183.158:42848/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#NL%20HY2-TLS%2002",
-    "country": "NL",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
+    "last_ok": "2027-01-02T08:18:01Z",
+    "last_check": "2027-01-02T08:18:01Z"
   },
   {
     "uri": "hysteria2://8e45bf00-1479-42fc-93b4-2afea7940557@45.198.0.147:443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#PL%20HY2-TLS%2001",
     "country": "PL",
     "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
+    "last_ok": "2027-01-02T08:18:01Z",
+    "last_check": "2027-01-02T08:18:01Z"
   },
   {
     "uri": "hysteria2://8e45bf00-1479-42fc-93b4-2afea7940557@62.182.192.247:443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#SE%20HY2-TLS%2001",
     "country": "SE",
     "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
+    "last_ok": "2027-01-02T08:18:01Z",
+    "last_check": "2027-01-02T08:18:01Z"
   },
   {
     "uri": "hysteria2://d042d150716709bb778cc73889cddb02@138.2.89.249:443/?alpn=h3\u0026insecure=1\u0026obfs=salamander\u0026obfs-password=309502c4a8df10b46fb976d4a8c43f42\u0026sni=youtube.com#SG%20HY2-TLS-OBFS%2001",
     "country": "SG",
     "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
+    "last_ok": "2027-01-02T08:18:01Z",
+    "last_check": "2027-01-02T08:18:01Z"
   },
   {
-    "uri": "hysteria2://f87376e17da040ed04c9665ce8972930@138.2.73.238:50160/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#SG%20HY2-TLS%2002",
+    "uri": "hysteria2://6ddb6a68-d5f5-ca30-3943-cf0c9876d50c@172.236.139.236:443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#SG%20HY2-TLS%2002",
     "country": "SG",
     "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
+    "last_ok": "2027-01-02T08:18:01Z",
+    "last_check": "2027-01-02T08:18:01Z"
   },
   {
-    "uri": "hysteria2://dca14e9f-0501-4b65-b740-b801c09fd80c@168.138.161.153:16435/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#SG%20HY2-TLS%2003",
-    "country": "SG",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://6ddb6a68-d5f5-ca30-3943-cf0c9876d50c@172.236.139.236:443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#SG%20HY2-TLS%2004",
-    "country": "SG",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://6bd75dc7-9113-4e8a-a72d-5f0c7ceecb75@107.172.234.224:61005/?alpn=h3\u0026insecure=1\u0026obfs=salamander\u0026obfs-password=def1dc3d87f34678d363551c6fff3bf7\u0026sni=youtube.com#US%20HY2-TLS-OBFS%2001",
+    "uri": "hysteria2://7afc60e328294e377a62701d4678e4d0@129.153.202.120:443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#US%20HY2-TLS%2001",
     "country": "US",
     "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://7afc60e328294e377a62701d4678e4d0@129.153.202.120:443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#US%20HY2-TLS%2002",
-    "country": "US",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://2EeD-bWmZtzgHNfxBnUGWwwBOhPym0NjGkYVqOn8dvEIuTy6@16.216.65.131:8443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#US%20HY2-TLS%2003",
-    "country": "US",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://0b396097d052915ef304b40d2bda6a2d@179.254.94.184:8443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#US%20HY2-TLS%2004",
-    "country": "US",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://dongtaiwang.com@198.247.124.187:23456/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#US%20HY2-TLS%2005",
-    "country": "US",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://b652305a-0c63-4527-8cb3-0ea582076124@209.50.228.248:2443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#US%20HY2-TLS%2006",
-    "country": "US",
-    "misses": 1,
-    "last_ok": "2027-01-02T07:43:54Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://b652305a-0c63-4527-8cb3-0ea582076124@23.80.89.75:2443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#US%20HY2-TLS%2007",
-    "country": "US",
-    "misses": 1,
-    "last_ok": "2027-01-02T07:43:54Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://b652305a-0c63-4527-8cb3-0ea582076124@23.82.99.162:2443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#US%20HY2-TLS%2008",
-    "country": "US",
-    "misses": 1,
-    "last_ok": "2027-01-02T07:43:54Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://YR0LniF7pq@47.251.172.5:57577/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#US%20HY2-TLS%2009",
-    "country": "US",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
-  },
-  {
-    "uri": "hysteria2://4afd4e1b1b0edd429b10d800a1cf64a7@47.89.232.46:8443/?alpn=h3\u0026insecure=1\u0026sni=youtube.com#US%20HY2-TLS%2010",
-    "country": "US",
-    "misses": 0,
-    "last_ok": "2027-01-02T07:58:37Z",
-    "last_check": "2027-01-02T07:58:37Z"
+    "last_ok": "2027-01-02T08:18:01Z",
+    "last_check": "2027-01-02T08:18:01Z"
   }
 ]
