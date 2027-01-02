@@ -29,16 +29,16 @@ const (
 	defaultOutFile   = "hy2/hy2-working.txt"
 	defaultOutB64    = "hy2/hy2-working-base64.txt"
 	defaultStateFile = "hy2/hy2-state.json"
-	defaultMaxTest   = 0 // 0 = test ALL unique Hysteria 2 configs
-	defaultConc      = 25
-	defaultRetryConc = 10
-	fetchTimeout     = 10 * time.Second
+	defaultMaxTest   = 0 // 0 = test ALL unique Hysteria 2 TLS configs
+	defaultConc      = 30
+	defaultRetryConc = 12
+	fetchTimeout     = 15 * time.Second
 	dnsTimeout       = 3 * time.Second
 	dnsConcurrency   = 64
-	defaultProxySec  = 6
-	defaultRetrySec  = 10
-	defaultYTSec     = 6
-	maxFeedBytes     = 15 << 20 // 15 MiB per feed
+	defaultProxySec  = 8
+	defaultRetrySec  = 12
+	defaultYTSec     = 8
+	maxFeedBytes     = 20 << 20 // 20 MiB per feed
 	baseListenPort   = 25000
 	maxSampleLogs    = 5
 	ytUserAgent      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -63,8 +63,6 @@ type hy2Node struct {
 	host        string
 	port        int
 	auth        string
-	obfsType    string
-	obfsPass    string
 	testSNI     string
 	fromPrev    bool
 	prevMisses  int
@@ -158,9 +156,50 @@ func (s *failStats) snapshotSamples() []string {
 	return out
 }
 
+type countryLookupStats struct {
+	ipinfoLiteOK atomic.Int64
+	ipinfoStdOK  atomic.Int64
+	ipapiOK      atomic.Int64
+	sampleMu     sync.Mutex
+	samples      []string
+}
+
+func (s *countryLookupStats) addSample(source, msg string) {
+	msg = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(msg, "\r", " "), "\n", " "))
+	if len(msg) > 160 {
+		msg = msg[:160] + "..."
+	}
+	entry := fmt.Sprintf("[%s] %s", source, msg)
+	s.sampleMu.Lock()
+	defer s.sampleMu.Unlock()
+	if len(s.samples) >= maxSampleLogs {
+		return
+	}
+	for _, existing := range s.samples {
+		if existing == entry {
+			return
+		}
+	}
+	s.samples = append(s.samples, entry)
+}
+
+func (s *countryLookupStats) snapshotSamples() []string {
+	s.sampleMu.Lock()
+	defer s.sampleMu.Unlock()
+	out := make([]string, len(s.samples))
+	copy(out, s.samples)
+	return out
+}
+
+func readSnippet(r io.Reader) string {
+	b, _ := io.ReadAll(io.LimitReader(r, 160))
+	return strings.TrimSpace(string(b))
+}
+
 type config struct {
 	hy2Bin            string
 	sourcesFile       string
+	extraSourcesFile  string
 	outFile           string
 	outB64File        string
 	stateFile         string
@@ -220,7 +259,8 @@ func main() {
 
 	cfg := config{
 		hy2Bin:            envStr("HY2_BIN", "hysteria"),
-		sourcesFile:       envStr("SOURCES_FILE", "sources.txt"),
+		sourcesFile:       envStr("SOURCES_FILE", "hy2/sources.txt"),
+		extraSourcesFile:  envStr("EXTRA_SOURCES_FILE", "sources.txt"),
 		outFile:           envStr("OUT_FILE", defaultOutFile),
 		outB64File:        envStr("OUT_B64_FILE", defaultOutB64),
 		stateFile:         envStr("STATE_FILE", defaultStateFile),
@@ -248,12 +288,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	sources, err := loadSources(cfg.sourcesFile)
+	sources, err := loadSources(cfg.sourcesFile, cfg.extraSourcesFile)
 	if err != nil || len(sources) == 0 {
-		fmt.Fprintf(os.Stderr, "failed to load sources from %s: %v\n", cfg.sourcesFile, err)
+		fmt.Fprintf(os.Stderr, "failed to load sources from %s (extra=%s): %v\n", cfg.sourcesFile, cfg.extraSourcesFile, err)
 		os.Exit(1)
 	}
-	fmt.Printf("Core=%s | feeds=%d | out=%s | state=%s | conc=%d | onlyPort=%d | resolveToIP=%v | testTargetSNI=%v | insecure=%v | outSNI=%s | maxMisses=%d | checkYT=%v\n",
+	fmt.Printf("Core=%s | obfs=disabled (HY2-TLS only) | feeds=%d | out=%s | state=%s | conc=%d | onlyPort=%d | resolveToIP=%v | testTargetSNI=%v | insecure=%v | outSNI=%s | maxMisses=%d | checkYT=%v\n",
 		cfg.hy2Bin, len(sources), cfg.outFile, cfg.stateFile, cfg.concurrency, cfg.onlyPort, cfg.resolveToIP, cfg.testTargetSNI, cfg.allowInsecure, cfg.targetSNI, cfg.maxMisses, cfg.checkYouTube)
 
 	seeds := loadPrevSeeds(cfg.stateFile, cfg.outFile)
@@ -264,9 +304,9 @@ func main() {
 	fmt.Printf("Fetched %d raw hysteria2/hy2 URI lines in %s\n", len(rawURIs), time.Since(t).Round(time.Millisecond))
 
 	t = time.Now()
-	prevNodes, newNodes, obfsCount, drops := parseAndDedup(seeds, rawURIs, cfg)
-	fmt.Printf("Parsed %d unique HY2-TLS configs (old=%d, new=%d | salamander_obfs=%d) in %s\n",
-		len(prevNodes)+len(newNodes), len(prevNodes), len(newNodes), obfsCount, time.Since(t).Round(time.Millisecond))
+	prevNodes, newNodes, drops := parseAndDedup(seeds, rawURIs, cfg)
+	fmt.Printf("Parsed %d unique plain HY2-TLS configs (old=%d, new=%d | obfs=0) in %s\n",
+		len(prevNodes)+len(newNodes), len(prevNodes), len(newNodes), time.Since(t).Round(time.Millisecond))
 	if len(drops) > 0 {
 		fmt.Printf("Parser drops -> %s\n", formatSortedCounts(drops))
 	}
@@ -276,7 +316,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "failed writing outputs: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("WARNING: 0 HY2 configs parsed; %s is empty\n", cfg.outFile)
+		fmt.Printf("WARNING: 0 plain HY2-TLS port-%d configs parsed; %s is empty\n", cfg.onlyPort, cfg.outFile)
 		return
 	}
 
@@ -389,11 +429,8 @@ func main() {
 		outputNodes = append(outputNodes, graceNodes...)
 	}
 
-	ipv4Count, ipv6Count, domainCount, finalObfs := 0, 0, 0, 0
+	ipv4Count, ipv6Count, domainCount := 0, 0, 0
 	for _, n := range outputNodes {
-		if n.obfsType != "" {
-			finalObfs++
-		}
 		if ip := net.ParseIP(n.host); ip != nil {
 			if ip.To4() != nil {
 				ipv4Count++
@@ -406,8 +443,8 @@ func main() {
 	}
 	fmt.Printf("Retention summary -> old passed: %d | grace kept: %d | permanently removed: %d | new added: %d | saved: %d | tracked state: %d\n",
 		prevPassed+prevRescued, len(graceNodes), permRemoved, newPassed, len(outputNodes), len(stateNodes))
-	fmt.Printf("Final breakdown -> salamander_obfs=%d | addr(ipv4=%d, ipv6=%d, domain=%d)\n",
-		finalObfs, ipv4Count, ipv6Count, domainCount)
+	fmt.Printf("Final breakdown -> type=HY2-TLS (no obfs) | addr(ipv4=%d, ipv6=%d, domain=%d)\n",
+		ipv4Count, ipv6Count, domainCount)
 
 	if len(stateNodes) > 0 {
 		var needLookup []*hy2Node
@@ -432,7 +469,7 @@ func main() {
 		os.Exit(1)
 	}
 	if len(outputNodes) == 0 {
-		fmt.Printf("WARNING: 0 working HY2 configs saved to %s (check sample logs above; UDP may be blocked or TEST_TARGET_SNI=%v rejected)\n",
+		fmt.Printf("WARNING: 0 working HY2-TLS configs saved to %s (check sample logs above; UDP may be blocked or TEST_TARGET_SNI=%v rejected)\n",
 			cfg.outFile, cfg.testTargetSNI)
 	}
 	fmt.Printf("Saved %s, %s, and %s | total runtime: %s\n",
@@ -443,9 +480,6 @@ func sortNodes(nodes []*hy2Node) {
 	sort.Slice(nodes, func(i, j int) bool {
 		if nodes[i].country != nodes[j].country {
 			return nodes[i].country < nodes[j].country
-		}
-		if (nodes[i].obfsType != "") != (nodes[j].obfsType != "") {
-			return nodes[i].obfsType != ""
 		}
 		if nodes[i].host != nodes[j].host {
 			return nodes[i].host < nodes[j].host
@@ -570,6 +604,72 @@ func portSpecContains(raw string, target int) bool {
 	return false
 }
 
+// rewriteAuthorityPortRange rewrites port-hopping authority syntax (e.g. host:400-500 or host:443,8443)
+// to targetPort before url.Parse when targetPort is included in the range/list.
+func rewriteAuthorityPortRange(raw string, targetPort int) string {
+	if targetPort <= 0 {
+		return raw
+	}
+	schemeIdx := strings.Index(raw, "://")
+	if schemeIdx == -1 {
+		return raw
+	}
+	prefix := raw[:schemeIdx+3]
+	rest := raw[schemeIdx+3:]
+
+	end := len(rest)
+	for i, r := range rest {
+		if r == '/' || r == '?' {
+			end = i
+			break
+		}
+	}
+	authority := rest[:end]
+	tail := rest[end:]
+
+	userPart := ""
+	hostPort := authority
+	if atIdx := strings.LastIndex(authority, "@"); atIdx != -1 {
+		userPart = authority[:atIdx+1]
+		hostPort = authority[atIdx+1:]
+	}
+
+	var host, portSpec string
+	if strings.HasPrefix(hostPort, "[") {
+		rb := strings.Index(hostPort, "]")
+		if rb == -1 || rb+1 >= len(hostPort) || hostPort[rb+1] != ':' {
+			return raw
+		}
+		host = hostPort[:rb+1]
+		portSpec = hostPort[rb+2:]
+	} else if strings.Count(hostPort, ":") == 1 {
+		col := strings.Index(hostPort, ":")
+		host = hostPort[:col]
+		portSpec = hostPort[col+1:]
+	} else {
+		return raw
+	}
+
+	if !strings.ContainsAny(portSpec, "-,") {
+		return raw
+	}
+	if portSpecContains(portSpec, targetPort) {
+		return prefix + userPart + host + ":" + strconv.Itoa(targetPort) + tail
+	}
+	return raw
+}
+
+func parseQueryNormalized(rawQuery string) url.Values {
+	if strings.Contains(rawQuery, ";") {
+		rawQuery = strings.ReplaceAll(rawQuery, ";", "&")
+	}
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return url.Values{}
+	}
+	return q
+}
+
 func queryGetFold(q url.Values, keys ...string) string {
 	for _, k := range keys {
 		if v := strings.TrimSpace(q.Get(k)); v != "" {
@@ -617,22 +717,50 @@ func lastLine(s, fallback string) string {
 	return fallback
 }
 
-func loadSources(path string) ([]string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
+func loadSources(primaryPath, extraPath string) ([]string, error) {
 	var out []string
 	seen := make(map[string]bool)
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
+	loadedAny := false
+
+	readOne := func(path string, optional bool) error {
+		path = strings.TrimSpace(path)
+		if path == "" {
+			return nil
 		}
-		if !seen[line] {
-			seen[line] = true
-			out = append(out, line)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			if optional && os.IsNotExist(err) {
+				return nil
+			}
+			return err
 		}
+		loadedAny = true
+		count := 0
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			if !seen[line] {
+				seen[line] = true
+				out = append(out, line)
+				count++
+			}
+		}
+		fmt.Printf("Loaded %d unique feed URL(s) from %s\n", count, path)
+		return nil
+	}
+
+	if err := readOne(primaryPath, true); err != nil {
+		return nil, err
+	}
+	if extraPath != "" && extraPath != primaryPath {
+		if err := readOne(extraPath, true); err != nil {
+			return nil, err
+		}
+	}
+	if !loadedAny {
+		return nil, fmt.Errorf("no source files found (%s, %s)", primaryPath, extraPath)
 	}
 	return out, nil
 }
@@ -697,7 +825,7 @@ func fetchAllSources(sources []string) []string {
 			if err != nil {
 				return
 			}
-			req.Header.Set("User-Agent", "hy2-core-tester/2.1")
+			req.Header.Set("User-Agent", "hy2-tls-core-tester/3.0")
 			resp, err := client.Do(req)
 			if err != nil {
 				fmt.Printf("  [skip] %s (%v)\n", rawURL, err)
@@ -715,6 +843,8 @@ func fetchAllSources(sources []string) []string {
 			uris := extractHY2URIs(string(body))
 			if len(uris) > 0 {
 				fmt.Printf("  [ok]   %s -> %d HY2 URIs\n", rawURL, len(uris))
+			} else {
+				fmt.Printf("  [none] %s -> 0 HY2 URIs\n", rawURL)
 			}
 			mu.Lock()
 			all = append(all, uris...)
@@ -774,7 +904,7 @@ func decodeBase64Flexible(s string) ([]byte, error) {
 	return base64.RawURLEncoding.DecodeString(s)
 }
 
-func parseAndDedup(seeds []prevSeed, newLines []string, cfg config) ([]*hy2Node, []*hy2Node, int, map[string]int) {
+func parseAndDedup(seeds []prevSeed, newLines []string, cfg config) ([]*hy2Node, []*hy2Node, map[string]int) {
 	preSeen := make(map[string]bool)
 	drops := make(map[string]int)
 	var rawPrev, rawNew []*hy2Node
@@ -877,7 +1007,6 @@ func parseAndDedup(seeds []prevSeed, newLines []string, cfg config) ([]*hy2Node,
 	}
 
 	seen := make(map[string]bool)
-	obfsCount := 0
 	var prevNodes, newNodes []*hy2Node
 
 	for _, n := range rawPrev {
@@ -885,9 +1014,6 @@ func parseAndDedup(seeds []prevSeed, newLines []string, cfg config) ([]*hy2Node,
 			continue
 		}
 		seen[n.dedupKey] = true
-		if n.obfsType != "" {
-			obfsCount++
-		}
 		prevNodes = append(prevNodes, n)
 	}
 	for _, n := range rawNew {
@@ -896,25 +1022,29 @@ func parseAndDedup(seeds []prevSeed, newLines []string, cfg config) ([]*hy2Node,
 			continue
 		}
 		seen[n.dedupKey] = true
-		if n.obfsType != "" {
-			obfsCount++
-		}
 		newNodes = append(newNodes, n)
 	}
 
-	return prevNodes, newNodes, obfsCount, drops
+	return prevNodes, newNodes, drops
 }
 
 func parseHY2(raw string, cfg config) (*hy2Node, string) {
 	// Strip remark fragment before url.Parse so unescaped emojis/spaces/% don't reject valid URIs.
-	cleanRaw := raw
+	cleanRaw := strings.TrimSpace(raw)
 	if idx := strings.Index(cleanRaw, "#"); idx != -1 {
 		cleanRaw = cleanRaw[:idx]
 	}
+	cleanRaw = rewriteAuthorityPortRange(cleanRaw, cfg.onlyPort)
+
 	u, err := url.Parse(cleanRaw)
 	if err != nil {
 		return nil, "bad_fields"
 	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "hysteria2" && scheme != "hy2" {
+		return nil, "bad_scheme"
+	}
+
 	var auth string
 	if u.User != nil {
 		auth = u.User.Username()
@@ -930,23 +1060,30 @@ func parseHY2(raw string, cfg config) (*hy2Node, string) {
 		return nil, "bad_fields"
 	}
 
-	q := u.Query()
+	q := parseQueryNormalized(u.RawQuery)
+
+	// Strictly drop ANY obfs config (salamander, gecko, etc.) — plain Hysteria 2 + TLS only.
+	obfs := strings.ToLower(queryGetFold(q, "obfs"))
+	obfsPass := queryGetFold(q, "obfs-password", "obfs_password")
+	if (obfs != "" && obfs != "none") || obfsPass != "" {
+		return nil, "obfs_disabled"
+	}
+
+	mport := queryGetFold(q, "mport", "ports")
 	var port int
-	if pStr := strings.TrimSpace(u.Port()); pStr != "" {
+	if cfg.onlyPort > 0 && mport != "" && portSpecContains(mport, cfg.onlyPort) {
+		port = cfg.onlyPort
+	} else if pStr := strings.TrimSpace(u.Port()); pStr != "" {
 		var ok bool
 		port, ok = parsePort(pStr)
 		if !ok {
 			return nil, "bad_fields"
 		}
-	} else if mport := queryGetFold(q, "mport", "ports"); mport != "" {
-		if cfg.onlyPort > 0 && portSpecContains(mport, cfg.onlyPort) {
-			port = cfg.onlyPort
-		} else {
-			var ok bool
-			port, ok = extractFirstPort(mport)
-			if !ok {
-				return nil, "bad_fields"
-			}
+	} else if mport != "" {
+		var ok bool
+		port, ok = extractFirstPort(mport)
+		if !ok {
+			return nil, "bad_fields"
 		}
 	} else {
 		port = 443
@@ -954,21 +1091,6 @@ func parseHY2(raw string, cfg config) (*hy2Node, string) {
 
 	if cfg.onlyPort > 0 && port != cfg.onlyPort {
 		return nil, fmt.Sprintf("port_not_%d", cfg.onlyPort)
-	}
-
-	obfs := strings.ToLower(queryGetFold(q, "obfs"))
-	obfsPass := ""
-	if obfs == "none" {
-		obfs = ""
-	}
-	if obfs != "" {
-		if obfs != "salamander" {
-			return nil, "bad_obfs"
-		}
-		obfsPass = queryGetFold(q, "obfs-password", "obfs_password")
-		if obfsPass == "" {
-			return nil, "bad_obfs"
-		}
 	}
 
 	origSNI := queryGetFold(q, "sni", "peer")
@@ -982,10 +1104,6 @@ func parseHY2(raw string, cfg config) (*hy2Node, string) {
 		outQ.Set("insecure", "0")
 	}
 	outQ.Set("alpn", "h3")
-	if obfs == "salamander" {
-		outQ.Set("obfs", "salamander")
-		outQ.Set("obfs-password", obfsPass)
-	}
 
 	outURL := url.URL{
 		Scheme:   "hysteria2",
@@ -996,18 +1114,15 @@ func parseHY2(raw string, cfg config) (*hy2Node, string) {
 	}
 
 	n := &hy2Node{
-		host:     host,
-		port:     port,
-		auth:     auth,
-		obfsType: obfs,
-		obfsPass: obfsPass,
-		testSNI:  testSNI,
+		host:    host,
+		port:    port,
+		auth:    auth,
+		testSNI: testSNI,
 	}
 	n.applyServer = func(newHost string) {
 		n.host = newHost
 		outURL.Host = net.JoinHostPort(newHost, strconv.Itoa(port))
-		n.dedupKey = fmt.Sprintf("hysteria2|%s|%d|%s|%s|%s",
-			strings.ToLower(newHost), port, auth, obfs, obfsPass)
+		n.dedupKey = fmt.Sprintf("hysteria2|%s|%d|%s", strings.ToLower(newHost), port, auth)
 	}
 	n.rewriteURI = func(label string) string {
 		c := outURL
@@ -1164,14 +1279,6 @@ func buildHysteriaConfig(n *hy2Node, localPort int, cfg config) ([]byte, error) 
 			"listen": fmt.Sprintf("127.0.0.1:%d", localPort),
 		},
 		"lazy": true,
-	}
-	if n.obfsType == "salamander" {
-		hy2Cfg["obfs"] = map[string]any{
-			"type": "salamander",
-			"salamander": map[string]any{
-				"password": n.obfsPass,
-			},
-		}
 	}
 	return json.Marshal(hy2Cfg)
 }
@@ -1384,52 +1491,81 @@ func resolveCountries(nodes []*hy2Node, ipinfoToken string) {
 	}
 
 	client := &http.Client{Timeout: 8 * time.Second}
+	stats := &countryLookupStats{}
 	results := make(map[string]string, len(ips))
 	var pendingBatch []string
+	var ipinfoAuthFailed atomic.Bool
 
 	if ipinfoToken != "" {
 		var mu sync.Mutex
 		var wg sync.WaitGroup
-		sem := make(chan struct{}, 20)
+		sem := make(chan struct{}, 8)
 		for _, ip := range ips {
 			wg.Add(1)
 			go func(addr string) {
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				cc := lookupIPInfo(client, addr, ipinfoToken)
-				mu.Lock()
-				if cc != "" {
-					results[addr] = cc
-				} else {
-					pendingBatch = append(pendingBatch, addr)
+
+				if !ipinfoAuthFailed.Load() {
+					if cc := lookupIPInfoLite(client, addr, ipinfoToken, stats, &ipinfoAuthFailed); cc != "" {
+						stats.ipinfoLiteOK.Add(1)
+						mu.Lock()
+						results[addr] = cc
+						mu.Unlock()
+						return
+					}
+					if !ipinfoAuthFailed.Load() {
+						if cc := lookupIPInfoStd(client, addr, ipinfoToken, stats, &ipinfoAuthFailed); cc != "" {
+							stats.ipinfoStdOK.Add(1)
+							mu.Lock()
+							results[addr] = cc
+							mu.Unlock()
+							return
+						}
+					}
 				}
+				mu.Lock()
+				pendingBatch = append(pendingBatch, addr)
 				mu.Unlock()
 			}(ip)
 		}
 		wg.Wait()
 	} else {
+		fmt.Println("  [country] IPINFO_TOKEN is empty — using ip-api.com batch fallback")
 		pendingBatch = ips
 	}
 
 	for i := 0; i < len(pendingBatch); i += 100 {
+		if i > 0 {
+			time.Sleep(1500 * time.Millisecond)
+		}
 		end := i + 100
 		if end > len(pendingBatch) {
 			end = len(pendingBatch)
 		}
-		for ip, cc := range lookupIPAPIBatch(client, pendingBatch[i:end]) {
+		for ip, cc := range lookupIPAPIBatch(client, pendingBatch[i:end], stats) {
 			results[ip] = cc
+			stats.ipapiOK.Add(1)
 		}
 	}
 
+	unresolved := 0
 	for ip, group := range byIP {
 		cc := results[ip]
 		if cc == "" {
 			cc = "UN"
+			unresolved += len(group)
 		}
 		for _, n := range group {
 			n.country = cc
 		}
+	}
+
+	fmt.Printf("  [country] unique_ips=%d | resolved=%d | ipinfo_lite=%d | ipinfo_std=%d | ipapi=%d | nodes_UN=%d\n",
+		len(ips), len(results), stats.ipinfoLiteOK.Load(), stats.ipinfoStdOK.Load(), stats.ipapiOK.Load(), unresolved)
+	for _, sample := range stats.snapshotSamples() {
+		fmt.Printf("  [country-err] %s\n", sample)
 	}
 }
 
@@ -1440,55 +1576,136 @@ func resolveIP(host string) string {
 	return lookupBestIP(host, net.DefaultResolver)
 }
 
-func lookupIPInfo(client *http.Client, ip, ipinfoToken string) string {
+func lookupIPInfoLite(client *http.Client, ip, ipinfoToken string, stats *countryLookupStats, authFailed *atomic.Bool) string {
 	endpoint := fmt.Sprintf("https://api.ipinfo.io/lite/%s?token=%s", url.PathEscape(ip), url.QueryEscape(ipinfoToken))
-	resp, err := client.Get(endpoint)
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 	if err != nil {
 		return ""
 	}
+	req.Header.Set("User-Agent", "hy2-tls-core-tester/3.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		stats.addSample("ipinfo_lite", err.Error())
+		return ""
+	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		authFailed.Store(true)
+	}
 	if resp.StatusCode != http.StatusOK {
+		stats.addSample("ipinfo_lite", fmt.Sprintf("HTTP %d: %s", resp.StatusCode, readSnippet(resp.Body)))
 		return ""
 	}
 	var res struct {
 		CountryCode string `json:"country_code"`
+		Country     string `json:"country"`
 	}
-	if json.NewDecoder(resp.Body).Decode(&res) == nil && len(res.CountryCode) == 2 {
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		stats.addSample("ipinfo_lite", "json: "+err.Error())
+		return ""
+	}
+	if len(res.CountryCode) == 2 {
 		return strings.ToUpper(res.CountryCode)
 	}
+	if len(res.Country) == 2 {
+		return strings.ToUpper(res.Country)
+	}
+	stats.addSample("ipinfo_lite", "missing 2-letter country field")
 	return ""
 }
 
-func lookupIPAPIBatch(client *http.Client, ips []string) map[string]string {
+func lookupIPInfoStd(client *http.Client, ip, ipinfoToken string, stats *countryLookupStats, authFailed *atomic.Bool) string {
+	endpoint := fmt.Sprintf("https://ipinfo.io/%s/json?token=%s", url.PathEscape(ip), url.QueryEscape(ipinfoToken))
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("User-Agent", "hy2-tls-core-tester/3.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		stats.addSample("ipinfo_std", err.Error())
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		authFailed.Store(true)
+	}
+	if resp.StatusCode != http.StatusOK {
+		stats.addSample("ipinfo_std", fmt.Sprintf("HTTP %d: %s", resp.StatusCode, readSnippet(resp.Body)))
+		return ""
+	}
+	var res struct {
+		Country     string `json:"country"`
+		CountryCode string `json:"country_code"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		stats.addSample("ipinfo_std", "json: "+err.Error())
+		return ""
+	}
+	if len(res.Country) == 2 {
+		return strings.ToUpper(res.Country)
+	}
+	if len(res.CountryCode) == 2 {
+		return strings.ToUpper(res.CountryCode)
+	}
+	stats.addSample("ipinfo_std", "missing 2-letter country field")
+	return ""
+}
+
+func lookupIPAPIBatch(client *http.Client, ips []string, stats *countryLookupStats) map[string]string {
 	out := make(map[string]string, len(ips))
 	payload, err := json.Marshal(ips)
 	if err != nil {
 		return out
 	}
-	resp, err := client.Post(
-		"http://ip-api.com/batch?fields=status,query,countryCode",
-		"application/json",
-		strings.NewReader(string(payload)),
-	)
-	if err != nil {
-		return out
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return out
-	}
-	var rows []struct {
-		Status      string `json:"status"`
-		Query       string `json:"query"`
-		CountryCode string `json:"countryCode"`
-	}
-	if json.NewDecoder(resp.Body).Decode(&rows) != nil {
-		return out
-	}
-	for _, r := range rows {
-		if r.Status == "success" && len(r.CountryCode) == 2 {
-			out[r.Query] = strings.ToUpper(r.CountryCode)
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			time.Sleep(3 * time.Second)
 		}
+		req, err := http.NewRequest(
+			http.MethodPost,
+			"http://ip-api.com/batch?fields=status,query,countryCode,message",
+			bytes.NewReader(payload),
+		)
+		if err != nil {
+			return out
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "hy2-tls-core-tester/3.0")
+		resp, err := client.Do(req)
+		if err != nil {
+			stats.addSample("ipapi", err.Error())
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		resp.Body.Close()
+
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			stats.addSample("ipapi", fmt.Sprintf("HTTP %d: %s", resp.StatusCode, readSnippet(bytes.NewReader(body))))
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			stats.addSample("ipapi", fmt.Sprintf("HTTP %d: %s", resp.StatusCode, readSnippet(bytes.NewReader(body))))
+			return out
+		}
+		var rows []struct {
+			Status      string `json:"status"`
+			Query       string `json:"query"`
+			CountryCode string `json:"countryCode"`
+			Message     string `json:"message"`
+		}
+		if err := json.Unmarshal(body, &rows); err != nil {
+			stats.addSample("ipapi", "json: "+err.Error())
+			return out
+		}
+		for _, r := range rows {
+			if r.Status == "success" && len(r.CountryCode) == 2 {
+				out[r.Query] = strings.ToUpper(r.CountryCode)
+			} else if r.Message != "" {
+				stats.addSample("ipapi", fmt.Sprintf("%s: %s", r.Query, r.Message))
+			}
+		}
+		return out
 	}
 	return out
 }
@@ -1511,11 +1728,7 @@ func writeOutputsAndState(outputNodes, stateNodes []*hy2Node, cfg config, checkT
 			cc = "UN"
 		}
 		counts[cc]++
-		tag := "HY2-TLS"
-		if n.obfsType != "" {
-			tag = "HY2-TLS-OBFS"
-		}
-		label := fmt.Sprintf("%s %s %02d", cc, tag, counts[cc])
+		label := fmt.Sprintf("%s HY2-TLS %02d", cc, counts[cc])
 		labelsByKey[n.dedupKey] = label
 		lines = append(lines, n.rewriteURI(label))
 	}
