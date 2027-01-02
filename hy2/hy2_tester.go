@@ -30,10 +30,8 @@ const (
 	defaultOutB64    = "hy2/hy2-working-base64.txt"
 	defaultStateFile = "hy2/hy2-state.json"
 	defaultMaxTest   = 0 // 0 = test ALL unique Hysteria 2 configs
-	defaultBatchSize = 60
-	batchConcurrency = 3
-	retryBatchSize   = 30
-	retryConcurrency = 2
+	defaultConc      = 25
+	defaultRetryConc = 10
 	fetchTimeout     = 10 * time.Second
 	dnsTimeout       = 3 * time.Second
 	dnsConcurrency   = 64
@@ -42,8 +40,7 @@ const (
 	defaultYTSec     = 6
 	maxFeedBytes     = 15 << 20 // 15 MiB per feed
 	baseListenPort   = 25000
-	portStride       = defaultBatchSize + 40
-	portSlotCount    = 30 // local ports stay within 25000..27959
+	maxSampleLogs    = 5
 	ytUserAgent      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
@@ -65,13 +62,15 @@ type stateEntry struct {
 type hy2Node struct {
 	host        string
 	port        int
+	auth        string
 	obfsType    string
+	obfsPass    string
+	testSNI     string
 	fromPrev    bool
 	prevMisses  int
 	misses      int
 	lastOK      string
 	dedupKey    string
-	outbound    map[string]any
 	applyServer func(newHost string)
 	rewriteURI  func(label string) string
 	country     string
@@ -79,30 +78,88 @@ type hy2Node struct {
 
 type failStats struct {
 	passedBase   atomic.Int64
+	startErr     atomic.Int64
+	authErr      atomic.Int64
 	proxy502     atomic.Int64
 	tlsErr       atomic.Int64
 	timeoutErr   atomic.Int64
 	eofResetErr  atomic.Int64
 	badStatusErr atomic.Int64
 	otherErr     atomic.Int64
+
+	sampleMu sync.Mutex
+	samples  []string
 }
 
-func (s *failStats) recordErr(err error) {
-	msg := strings.ToLower(err.Error())
+func (s *failStats) addSample(stage, msg string) {
+	msg = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(msg, "\r", " "), "\n", " | "))
+	if msg == "" {
+		return
+	}
+	if len(msg) > 220 {
+		msg = msg[:220] + "..."
+	}
+	entry := fmt.Sprintf("[%s] %s", stage, msg)
+	s.sampleMu.Lock()
+	defer s.sampleMu.Unlock()
+	if len(s.samples) >= maxSampleLogs {
+		return
+	}
+	for _, existing := range s.samples {
+		if existing == entry {
+			return
+		}
+	}
+	s.samples = append(s.samples, entry)
+}
+
+func (s *failStats) record(stage string, err error, statusCode int, hy2Logs string) {
+	parts := make([]string, 0, 2)
+	if hy2Logs != "" {
+		parts = append(parts, strings.ToLower(hy2Logs))
+	}
+	if err != nil {
+		parts = append(parts, strings.ToLower(err.Error()))
+	}
+	combined := strings.Join(parts, " ")
+
 	switch {
-	case strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded"):
-		s.timeoutErr.Add(1)
-	case strings.Contains(msg, "tls") || strings.Contains(msg, "x509") || strings.Contains(msg, "handshake") || strings.Contains(msg, "unrecognized name"):
+	case strings.Contains(combined, "authentication error") || strings.Contains(combined, "auth failed") || strings.Contains(combined, "invalid password") || strings.Contains(combined, "401") || strings.Contains(combined, "403"):
+		s.authErr.Add(1)
+	case strings.Contains(combined, "crypto_error") || strings.Contains(combined, "x509") || strings.Contains(combined, "certificate") || strings.Contains(combined, "tls") || strings.Contains(combined, "handshake") || strings.Contains(combined, "unrecognized name"):
 		s.tlsErr.Add(1)
-	case strings.Contains(msg, "eof") || strings.Contains(msg, "reset") || strings.Contains(msg, "broken pipe"):
+	case strings.Contains(combined, "no recent network") || strings.Contains(combined, "timeout") || strings.Contains(combined, "deadline exceeded"):
+		s.timeoutErr.Add(1)
+	case strings.Contains(combined, "eof") || strings.Contains(combined, "reset") || strings.Contains(combined, "refused") || strings.Contains(combined, "broken pipe") || strings.Contains(combined, "unreachable") || strings.Contains(combined, "closed"):
 		s.eofResetErr.Add(1)
+	case statusCode == http.StatusBadGateway:
+		s.proxy502.Add(1)
+	case statusCode > 0:
+		s.badStatusErr.Add(1)
 	default:
 		s.otherErr.Add(1)
 	}
+
+	sample := lastLine(hy2Logs, "")
+	if sample == "" && err != nil {
+		sample = err.Error()
+	}
+	if sample == "" && statusCode > 0 {
+		sample = fmt.Sprintf("HTTP %d", statusCode)
+	}
+	s.addSample(stage, sample)
+}
+
+func (s *failStats) snapshotSamples() []string {
+	s.sampleMu.Lock()
+	defer s.sampleMu.Unlock()
+	out := make([]string, len(s.samples))
+	copy(out, s.samples)
+	return out
 }
 
 type config struct {
-	singBoxBin        string
+	hy2Bin            string
 	sourcesFile       string
 	outFile           string
 	outB64File        string
@@ -117,6 +174,8 @@ type config struct {
 	checkYouTube      bool
 	ytTestURL         string
 	maxTest           int
+	concurrency       int
+	retryConcurrency  int
 	proxyTimeout      time.Duration
 	retryTimeout      time.Duration
 	ytTimeout         time.Duration
@@ -141,9 +200,21 @@ func main() {
 	if maxMisses < 1 {
 		maxMisses = 1
 	}
+	conc := envInt("CONCURRENCY", defaultConc)
+	if conc < 1 {
+		conc = 1
+	} else if conc > 100 {
+		conc = 100
+	}
+	retryConc := envInt("RETRY_CONCURRENCY", defaultRetryConc)
+	if retryConc < 1 {
+		retryConc = 1
+	} else if retryConc > 50 {
+		retryConc = 50
+	}
 
 	cfg := config{
-		singBoxBin:        envStr("SINGBOX_BIN", "sing-box"),
+		hy2Bin:            envStr("HY2_BIN", "hysteria"),
 		sourcesFile:       envStr("SOURCES_FILE", "sources.txt"),
 		outFile:           envStr("OUT_FILE", defaultOutFile),
 		outB64File:        envStr("OUT_B64_FILE", defaultOutB64),
@@ -158,10 +229,17 @@ func main() {
 		checkYouTube:      envBool("CHECK_YOUTUBE", true),
 		ytTestURL:         envStr("YT_TEST_URL", defaultYTTestURL),
 		maxTest:           envInt("MAX_TEST", defaultMaxTest),
+		concurrency:       conc,
+		retryConcurrency:  retryConc,
 		proxyTimeout:      time.Duration(proxySec) * time.Second,
 		retryTimeout:      time.Duration(retrySec) * time.Second,
 		ytTimeout:         time.Duration(ytSec) * time.Second,
 		ipinfoToken:       strings.TrimSpace(os.Getenv("IPINFO_TOKEN")),
+	}
+
+	if _, err := exec.LookPath(cfg.hy2Bin); err != nil {
+		fmt.Fprintf(os.Stderr, "hysteria core binary %q not found in PATH: %v\n", cfg.hy2Bin, err)
+		os.Exit(1)
 	}
 
 	sources, err := loadSources(cfg.sourcesFile)
@@ -169,8 +247,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed to load sources from %s: %v\n", cfg.sourcesFile, err)
 		os.Exit(1)
 	}
-	fmt.Printf("Loaded %d feeds | out=%s | state=%s | resolveToIP=%v | testTargetSNI=%v | insecure=%v | outSNI=%s | maxMisses=%d | checkYT=%v\n",
-		len(sources), cfg.outFile, cfg.stateFile, cfg.resolveToIP, cfg.testTargetSNI, cfg.allowInsecure, cfg.targetSNI, cfg.maxMisses, cfg.checkYouTube)
+	fmt.Printf("Core=%s | feeds=%d | out=%s | state=%s | conc=%d | resolveToIP=%v | testTargetSNI=%v | insecure=%v | outSNI=%s | maxMisses=%d | checkYT=%v\n",
+		cfg.hy2Bin, len(sources), cfg.outFile, cfg.stateFile, cfg.concurrency, cfg.resolveToIP, cfg.testTargetSNI, cfg.allowInsecure, cfg.targetSNI, cfg.maxMisses, cfg.checkYouTube)
 
 	seeds := loadPrevSeeds(cfg.stateFile, cfg.outFile)
 	fmt.Printf("Loaded %d tracked old HY2 URI(s) from state/output files\n", len(seeds))
@@ -192,6 +270,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "failed writing outputs: %v\n", err)
 			os.Exit(1)
 		}
+		fmt.Printf("WARNING: 0 HY2 configs parsed; %s is empty\n", cfg.outFile)
 		return
 	}
 
@@ -216,7 +295,7 @@ func main() {
 	t = time.Now()
 	stats := &failStats{}
 	ytStats := &failStats{}
-	working := testAllBatches(candidates, cfg, defaultBatchSize, batchConcurrency, cfg.proxyTimeout, stats, ytStats)
+	working := testAllNodes(candidates, cfg, cfg.concurrency, cfg.proxyTimeout, stats, ytStats)
 
 	passedMap := make(map[string]bool, len(working))
 	prevPassed := 0
@@ -240,21 +319,27 @@ func main() {
 	fmt.Printf("Pass 1 working: %d/%d (base204=%d | old passed=%d/%d, new passed=%d/%d) in %s\n",
 		len(working), len(candidates), stats.passedBase.Load(), prevPassed, len(prevNodes), newPassed, len(newCandidates),
 		time.Since(t).Round(time.Millisecond))
-	fmt.Printf("Pass 1 base204 failures -> proxy_502=%d | timeout=%d | eof/reset=%d | tls=%d | bad_status=%d | other=%d\n",
-		stats.proxy502.Load(), stats.timeoutErr.Load(), stats.eofResetErr.Load(), stats.tlsErr.Load(), stats.badStatusErr.Load(), stats.otherErr.Load())
+	fmt.Printf("Pass 1 base204 failures -> start=%d | auth=%d | proxy_502=%d | timeout=%d | eof/reset=%d | tls=%d | bad_status=%d | other=%d\n",
+		stats.startErr.Load(), stats.authErr.Load(), stats.proxy502.Load(), stats.timeoutErr.Load(), stats.eofResetErr.Load(), stats.tlsErr.Load(), stats.badStatusErr.Load(), stats.otherErr.Load())
 	if cfg.checkYouTube {
-		fmt.Printf("Pass 1 youtube failures -> proxy_502=%d | timeout=%d | eof/reset=%d | tls=%d | bad_status=%d | other=%d\n",
-			ytStats.proxy502.Load(), ytStats.timeoutErr.Load(), ytStats.eofResetErr.Load(), ytStats.tlsErr.Load(), ytStats.badStatusErr.Load(), ytStats.otherErr.Load())
+		fmt.Printf("Pass 1 youtube failures -> start=%d | auth=%d | proxy_502=%d | timeout=%d | eof/reset=%d | tls=%d | bad_status=%d | other=%d\n",
+			ytStats.startErr.Load(), ytStats.authErr.Load(), ytStats.proxy502.Load(), ytStats.timeoutErr.Load(), ytStats.eofResetErr.Load(), ytStats.tlsErr.Load(), ytStats.badStatusErr.Load(), ytStats.otherErr.Load())
+	}
+	for _, sample := range stats.snapshotSamples() {
+		fmt.Printf("  [sample] %s\n", sample)
+	}
+	for _, sample := range ytStats.snapshotSamples() {
+		fmt.Printf("  [sample] %s\n", sample)
 	}
 
 	prevRescued := 0
 	if len(failedPrev) > 0 {
 		t = time.Now()
-		fmt.Printf("Retrying %d failed old HY2 config(s) with %s timeout (batch=%d, conc=%d)...\n",
-			len(failedPrev), cfg.retryTimeout, retryBatchSize, retryConcurrency)
+		fmt.Printf("Retrying %d failed old HY2 config(s) with %s timeout (conc=%d)...\n",
+			len(failedPrev), cfg.retryTimeout, cfg.retryConcurrency)
 		retryStats := &failStats{}
 		retryYTStats := &failStats{}
-		rescued := testAllBatches(failedPrev, cfg, retryBatchSize, retryConcurrency, cfg.retryTimeout, retryStats, retryYTStats)
+		rescued := testAllNodes(failedPrev, cfg, cfg.retryConcurrency, cfg.retryTimeout, retryStats, retryYTStats)
 		for _, n := range rescued {
 			if !passedMap[n.dedupKey] {
 				passedMap[n.dedupKey] = true
@@ -262,10 +347,10 @@ func main() {
 				prevRescued++
 			}
 		}
-		fmt.Printf("Retry result: rescued=%d/%d (base204=%d) in %s | base_fail(502=%d, to=%d, eof=%d, tls=%d, st=%d, oth=%d) | yt_fail(502=%d, to=%d, eof=%d, tls=%d, st=%d, oth=%d)\n",
+		fmt.Printf("Retry result: rescued=%d/%d (base204=%d) in %s | base_fail(st=%d, auth=%d, 502=%d, to=%d, eof=%d, tls=%d, http=%d, oth=%d) | yt_fail(auth=%d, 502=%d, to=%d, eof=%d, tls=%d, http=%d, oth=%d)\n",
 			prevRescued, len(failedPrev), retryStats.passedBase.Load(), time.Since(t).Round(time.Millisecond),
-			retryStats.proxy502.Load(), retryStats.timeoutErr.Load(), retryStats.eofResetErr.Load(), retryStats.tlsErr.Load(), retryStats.badStatusErr.Load(), retryStats.otherErr.Load(),
-			retryYTStats.proxy502.Load(), retryYTStats.timeoutErr.Load(), retryYTStats.eofResetErr.Load(), retryYTStats.tlsErr.Load(), retryYTStats.badStatusErr.Load(), retryYTStats.otherErr.Load())
+			retryStats.startErr.Load(), retryStats.authErr.Load(), retryStats.proxy502.Load(), retryStats.timeoutErr.Load(), retryStats.eofResetErr.Load(), retryStats.tlsErr.Load(), retryStats.badStatusErr.Load(), retryStats.otherErr.Load(),
+			retryYTStats.authErr.Load(), retryYTStats.proxy502.Load(), retryYTStats.timeoutErr.Load(), retryYTStats.eofResetErr.Load(), retryYTStats.tlsErr.Load(), retryYTStats.badStatusErr.Load(), retryYTStats.otherErr.Load())
 	}
 
 	nowISO := time.Now().UTC().Format(time.RFC3339)
@@ -339,6 +424,10 @@ func main() {
 	if err := writeOutputsAndState(outputNodes, stateNodes, cfg, nowISO); err != nil {
 		fmt.Fprintf(os.Stderr, "failed writing outputs: %v\n", err)
 		os.Exit(1)
+	}
+	if len(outputNodes) == 0 {
+		fmt.Printf("WARNING: 0 working HY2 configs saved to %s (check sample logs above; UDP may be blocked or TEST_TARGET_SNI=%v rejected)\n",
+			cfg.outFile, cfg.testTargetSNI)
 	}
 	fmt.Printf("Saved %s, %s, and %s | total runtime: %s\n",
 		cfg.outFile, cfg.outB64File, cfg.stateFile, time.Since(startTime).Round(time.Millisecond))
@@ -581,7 +670,7 @@ func fetchAllSources(sources []string) []string {
 			if err != nil {
 				return
 			}
-			req.Header.Set("User-Agent", "hy2-tls-tester/1.0")
+			req.Header.Set("User-Agent", "hy2-core-tester/2.0")
 			resp, err := client.Do(req)
 			if err != nil {
 				fmt.Printf("  [skip] %s (%v)\n", rawURL, err)
@@ -760,7 +849,6 @@ func parseAndDedup(seeds []prevSeed, newLines []string, cfg config) ([]*hy2Node,
 		}
 	}
 
-	// Final dedup on resolved IP so old IPs and newly resolved domains merge cleanly.
 	seen := make(map[string]bool)
 	obfsCount := 0
 	var prevNodes, newNodes []*hy2Node
@@ -791,7 +879,12 @@ func parseAndDedup(seeds []prevSeed, newLines []string, cfg config) ([]*hy2Node,
 }
 
 func parseHY2(raw string, cfg config) (*hy2Node, string) {
-	u, err := url.Parse(raw)
+	// Strip remark fragment before url.Parse so unescaped emojis/spaces/% don't reject valid URIs.
+	cleanRaw := raw
+	if idx := strings.Index(cleanRaw, "#"); idx != -1 {
+		cleanRaw = cleanRaw[:idx]
+	}
+	u, err := url.Parse(cleanRaw)
 	if err != nil {
 		return nil, "bad_fields"
 	}
@@ -846,29 +939,6 @@ func parseHY2(raw string, cfg config) (*hy2Node, string) {
 	origSNI := queryGetFold(q, "sni", "peer")
 	testSNI := resolveTestSNI(origSNI, host, cfg.targetSNI, cfg.testTargetSNI)
 
-	tlsObj := map[string]any{
-		"enabled":  true,
-		"insecure": cfg.allowInsecure,
-		"alpn":     []string{"h3"},
-	}
-	if testSNI != "" {
-		tlsObj["server_name"] = testSNI
-	}
-
-	ob := map[string]any{
-		"type":        "hysteria2",
-		"server":      host,
-		"server_port": port,
-		"password":    auth,
-		"tls":         tlsObj,
-	}
-	if obfs == "salamander" {
-		ob["obfs"] = map[string]any{
-			"type":     "salamander",
-			"password": obfsPass,
-		}
-	}
-
 	outQ := url.Values{}
 	outQ.Set("sni", cfg.targetSNI)
 	if cfg.allowInsecure {
@@ -893,12 +963,13 @@ func parseHY2(raw string, cfg config) (*hy2Node, string) {
 	n := &hy2Node{
 		host:     host,
 		port:     port,
+		auth:     auth,
 		obfsType: obfs,
-		outbound: ob,
+		obfsPass: obfsPass,
+		testSNI:  testSNI,
 	}
 	n.applyServer = func(newHost string) {
 		n.host = newHost
-		n.outbound["server"] = newHost
 		outURL.Host = net.JoinHostPort(newHost, strconv.Itoa(port))
 		n.dedupKey = fmt.Sprintf("hysteria2|%s|%d|%s|%s|%s",
 			strings.ToLower(newHost), port, auth, obfs, obfsPass)
@@ -991,167 +1062,87 @@ func lookupBestIP(host string, resolver *net.Resolver) string {
 	return ""
 }
 
-func testAllBatches(nodes []*hy2Node, cfg config, batchSize, concurrency int, timeout time.Duration, baseStats, ytStats *failStats) []*hy2Node {
-	var batches [][]*hy2Node
-	for i := 0; i < len(nodes); i += batchSize {
-		end := i + batchSize
-		if end > len(nodes) {
-			end = len(nodes)
-		}
-		batches = append(batches, nodes[i:end])
+func testAllNodes(nodes []*hy2Node, cfg config, concurrency int, timeout time.Duration, baseStats, ytStats *failStats) []*hy2Node {
+	if len(nodes) == 0 {
+		return nil
 	}
 
-	portSlots := make(chan int, portSlotCount)
-	for i := 0; i < portSlotCount; i++ {
-		portSlots <- i
+	portSlots := make(chan int, concurrency)
+	for i := 0; i < concurrency; i++ {
+		portSlots <- baseListenPort + i
 	}
+
+	jobs := make(chan *hy2Node)
+	go func() {
+		defer close(jobs)
+		for _, n := range nodes {
+			jobs <- n
+		}
+	}()
 
 	var working []*hy2Node
 	var mu sync.Mutex
 	var tested atomic.Int64
+	var okCount atomic.Int64
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, concurrency)
+	total := int64(len(nodes))
 
-	for idx, batch := range batches {
+	for i := 0; i < concurrency; i++ {
 		wg.Add(1)
-		go func(bIdx int, items []*hy2Node) {
+		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			for n := range jobs {
+				localPort := <-portSlots
+				ok := testSingleHY2(n, localPort, cfg, timeout, baseStats, ytStats)
+				portSlots <- localPort
 
-			slot := <-portSlots
-			defer func() { portSlots <- slot }()
-
-			portStart := baseListenPort + slot*portStride
-			passed := runBatch(bIdx, len(batches), items, portStart, cfg, timeout, baseStats, ytStats)
-			done := tested.Add(int64(len(items)))
-			fmt.Printf("Progress: %d/%d tested | batch passed: %d\n", done, len(nodes), len(passed))
-
-			if len(passed) > 0 {
-				mu.Lock()
-				working = append(working, passed...)
-				mu.Unlock()
+				if ok {
+					okCount.Add(1)
+					mu.Lock()
+					working = append(working, n)
+					mu.Unlock()
+				}
+				done := tested.Add(1)
+				if done%50 == 0 || done == total {
+					fmt.Printf("Progress: %d/%d tested | passed so far: %d\n", done, total, okCount.Load())
+				}
 			}
-		}(idx, batch)
+		}()
 	}
 	wg.Wait()
 	return working
 }
 
-func runBatch(batchIdx, totalBatches int, items []*hy2Node, portStart int, cfg config, timeout time.Duration, baseStats, ytStats *failStats) []*hy2Node {
-	valid, dropped := filterValidConfigs(items, portStart, cfg.singBoxBin)
-	if dropped > 0 {
-		fmt.Printf("  [batch %d/%d] dropped %d invalid config(s) via sing-box check\n", batchIdx+1, totalBatches, dropped)
+func buildHysteriaConfig(n *hy2Node, localPort int, cfg config) ([]byte, error) {
+	tlsCfg := map[string]any{
+		"insecure": cfg.allowInsecure,
 	}
-	if len(valid) == 0 {
-		return nil
+	if n.testSNI != "" {
+		tlsCfg["sni"] = n.testSNI
 	}
-	return execValidatedGroup(batchIdx, totalBatches, valid, portStart, cfg, timeout, baseStats, ytStats, 0)
-}
 
-func execValidatedGroup(batchIdx, totalBatches int, items []*hy2Node, portStart int, cfg config, timeout time.Duration, baseStats, ytStats *failStats, depth int) []*hy2Node {
-	if len(items) == 0 {
-		return nil
+	hy2Cfg := map[string]any{
+		"server": net.JoinHostPort(n.host, strconv.Itoa(n.port)),
+		"auth":   n.auth,
+		"tls":    tlsCfg,
+		"http": map[string]any{
+			"listen": fmt.Sprintf("127.0.0.1:%d", localPort),
+		},
+		"lazy": true,
 	}
-	passed, started, errMsg := runSingBoxGroup(items, portStart, cfg, timeout, baseStats, ytStats)
-	if started {
-		return passed
-	}
-	fmt.Printf("  [batch %d/%d] runtime start failed (%d nodes): %s\n", batchIdx+1, totalBatches, len(items), errMsg)
-	if len(items) <= 15 || depth >= 2 {
-		return nil
-	}
-	mid := len(items) / 2
-	left := execValidatedGroup(batchIdx, totalBatches, items[:mid], portStart, cfg, timeout, baseStats, ytStats, depth+1)
-	right := execValidatedGroup(batchIdx, totalBatches, items[mid:], portStart+mid, cfg, timeout, baseStats, ytStats, depth+1)
-	return append(left, right...)
-}
-
-func filterValidConfigs(items []*hy2Node, portStart int, bin string) ([]*hy2Node, int) {
-	if len(items) == 0 {
-		return nil, 0
-	}
-	if ok, _ := singBoxCheck(items, portStart, bin); ok {
-		return items, 0
-	}
-	if len(items) == 1 {
-		return nil, 1
-	}
-	mid := len(items) / 2
-	left, ld := filterValidConfigs(items[:mid], portStart, bin)
-	right, rd := filterValidConfigs(items[mid:], portStart+mid, bin)
-	return append(left, right...), ld + rd
-}
-
-func singBoxCheck(items []*hy2Node, portStart int, bin string) (bool, string) {
-	rawJSON, err := buildSingBoxConfig(items, portStart)
-	if err != nil {
-		return false, err.Error()
-	}
-	tmpPath, err := writeTempConfig(rawJSON)
-	if err != nil {
-		return false, err.Error()
-	}
-	defer os.Remove(tmpPath)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "check", "-c", tmpPath)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return false, lastLine(stderr.String(), err.Error())
-	}
-	return true, ""
-}
-
-func buildSingBoxConfig(items []*hy2Node, portStart int) ([]byte, error) {
-	inbounds := make([]map[string]any, 0, len(items))
-	outbounds := make([]map[string]any, 0, len(items)+1)
-	rules := make([]map[string]any, 0, len(items))
-
-	for i, item := range items {
-		inTag := fmt.Sprintf("in-%d", i)
-		outTag := fmt.Sprintf("out-%d", i)
-		inbounds = append(inbounds, map[string]any{
-			"type":        "mixed",
-			"tag":         inTag,
-			"listen":      "127.0.0.1",
-			"listen_port": portStart + i,
-		})
-		obCopy := make(map[string]any, len(item.outbound)+1)
-		for k, v := range item.outbound {
-			obCopy[k] = v
-		}
-		obCopy["tag"] = outTag
-		outbounds = append(outbounds, obCopy)
-		rules = append(rules, map[string]any{
-			"inbound":  []string{inTag},
-			"outbound": outTag,
-		})
-	}
-	outbounds = append(outbounds, map[string]any{"type": "direct", "tag": "direct"})
-
-	sbCfg := map[string]any{
-		"log": map[string]any{"level": "fatal"},
-		"dns": map[string]any{
-			"servers": []map[string]any{
-				{"type": "udp", "tag": "dns-direct", "server": "1.1.1.1"},
+	if n.obfsType == "salamander" {
+		hy2Cfg["obfs"] = map[string]any{
+			"type": "salamander",
+			"salamander": map[string]any{
+				"password": n.obfsPass,
 			},
-		},
-		"inbounds":  inbounds,
-		"outbounds": outbounds,
-		"route": map[string]any{
-			"default_domain_resolver": "dns-direct",
-			"rules":                   rules,
-			"final":                   "direct",
-		},
+		}
 	}
-	return json.Marshal(sbCfg)
+	return json.Marshal(hy2Cfg)
 }
 
 func writeTempConfig(rawJSON []byte) (string, error) {
-	tmp, err := os.CreateTemp("", "singbox-hy2-*.json")
+	tmp, err := os.CreateTemp("", "hy2-*.json")
 	if err != nil {
 		return "", err
 	}
@@ -1168,25 +1159,30 @@ func writeTempConfig(rawJSON []byte) (string, error) {
 	return tmpPath, nil
 }
 
-func runSingBoxGroup(items []*hy2Node, portStart int, cfg config, timeout time.Duration, baseStats, ytStats *failStats) ([]*hy2Node, bool, string) {
-	if len(items) == 0 {
-		return nil, true, ""
-	}
-	rawJSON, err := buildSingBoxConfig(items, portStart)
+func testSingleHY2(n *hy2Node, localPort int, cfg config, timeout time.Duration, baseStats, ytStats *failStats) bool {
+	rawJSON, err := buildHysteriaConfig(n, localPort, cfg)
 	if err != nil {
-		return nil, false, err.Error()
+		baseStats.startErr.Add(1)
+		baseStats.addSample("config", err.Error())
+		return false
 	}
 	tmpPath, err := writeTempConfig(rawJSON)
 	if err != nil {
-		return nil, false, err.Error()
+		baseStats.startErr.Add(1)
+		baseStats.addSample("tmpfile", err.Error())
+		return false
 	}
 	defer os.Remove(tmpPath)
 
-	cmd := exec.Command(cfg.singBoxBin, "run", "-c", tmpPath)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	cmd := exec.Command(cfg.hy2Bin, "client", "-c", tmpPath)
+	cmd.Env = append(os.Environ(), "HYSTERIA_DISABLE_UPDATE_CHECK=1", "HYSTERIA_LOG_LEVEL=warn")
+	var procLog bytes.Buffer
+	cmd.Stdout = &procLog
+	cmd.Stderr = &procLog
 	if err := cmd.Start(); err != nil {
-		return nil, false, err.Error()
+		baseStats.startErr.Add(1)
+		baseStats.addSample("start", err.Error())
+		return false
 	}
 
 	exited := make(chan struct{})
@@ -1195,69 +1191,51 @@ func runSingBoxGroup(items []*hy2Node, portStart int, cfg config, timeout time.D
 		waitErr = cmd.Wait()
 		close(exited)
 	}()
-	defer func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		<-exited
-	}()
 
-	firstAddr := fmt.Sprintf("127.0.0.1:%d", portStart)
-	lastAddr := fmt.Sprintf("127.0.0.1:%d", portStart+len(items)-1)
+	var stopOnce sync.Once
+	stopProc := func() {
+		stopOnce.Do(func() {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			<-exited
+		})
+	}
+	defer stopProc()
+
+	listenAddr := fmt.Sprintf("127.0.0.1:%d", localPort)
 	ready := false
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
 		case <-exited:
-			fallback := "process exited early"
+			fallback := "hysteria exited early"
 			if waitErr != nil {
 				fallback = waitErr.Error()
 			}
-			return nil, false, lastLine(stderr.String(), fallback)
+			baseStats.startErr.Add(1)
+			baseStats.addSample("exit", lastLine(procLog.String(), fallback))
+			return false
 		default:
 		}
-		c1, err1 := net.DialTimeout("tcp", firstAddr, 80*time.Millisecond)
-		if err1 == nil {
-			c1.Close()
-			if firstAddr == lastAddr {
-				ready = true
-				break
-			}
-			c2, err2 := net.DialTimeout("tcp", lastAddr, 80*time.Millisecond)
-			if err2 == nil {
-				c2.Close()
-				ready = true
-				break
-			}
+		conn, err := net.DialTimeout("tcp", listenAddr, 50*time.Millisecond)
+		if err == nil {
+			conn.Close()
+			ready = true
+			break
 		}
-		time.Sleep(30 * time.Millisecond)
+		time.Sleep(25 * time.Millisecond)
 	}
 	if !ready {
-		return nil, false, "timed out waiting for local listener ports"
+		stopProc()
+		baseStats.startErr.Add(1)
+		baseStats.addSample("listen", lastLine(procLog.String(), "timed out waiting for local HTTP proxy port"))
+		return false
 	}
 
-	var passed []*hy2Node
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	for i, item := range items {
-		wg.Add(1)
-		go func(idx int, n *hy2Node) {
-			defer wg.Done()
-			if !checkConfigWorks(portStart+idx, cfg, timeout, baseStats, ytStats) {
-				return
-			}
-			mu.Lock()
-			passed = append(passed, n)
-			mu.Unlock()
-		}(i, item)
-	}
-	wg.Wait()
-	return passed, true, ""
-}
-
-func checkConfigWorks(localPort int, cfg config, timeout time.Duration, baseStats, ytStats *failStats) bool {
-	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", localPort))
+	proxyURL, err := url.Parse("http://" + listenAddr)
 	if err != nil {
+		stopProc()
 		baseStats.otherErr.Add(1)
 		return false
 	}
@@ -1277,21 +1255,20 @@ func checkConfigWorks(localPort int, cfg config, timeout time.Duration, baseStat
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.testURL, nil)
 	if err != nil {
+		stopProc()
 		baseStats.otherErr.Add(1)
 		return false
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		baseStats.recordErr(err)
+		stopProc()
+		baseStats.record("base204", err, 0, procLog.String())
 		return false
 	}
 	resp.Body.Close()
-	if resp.StatusCode == http.StatusBadGateway {
-		baseStats.proxy502.Add(1)
-		return false
-	}
 	if resp.StatusCode != http.StatusNoContent {
-		baseStats.badStatusErr.Add(1)
+		stopProc()
+		baseStats.record("base204", nil, resp.StatusCode, procLog.String())
 		return false
 	}
 	baseStats.passedBase.Add(1)
@@ -1304,28 +1281,27 @@ func checkConfigWorks(localPort int, cfg config, timeout time.Duration, baseStat
 	defer ytCancel()
 	ytReq, err := http.NewRequestWithContext(ytCtx, http.MethodGet, cfg.ytTestURL, nil)
 	if err != nil {
+		stopProc()
 		ytStats.otherErr.Add(1)
 		return false
 	}
 	ytReq.Header.Set("User-Agent", ytUserAgent)
 	ytResp, err := client.Do(ytReq)
 	if err != nil {
-		ytStats.recordErr(err)
+		stopProc()
+		ytStats.record("youtube", err, 0, procLog.String())
 		return false
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(ytResp.Body, 4096))
 	ytResp.Body.Close()
 
-	if ytResp.StatusCode == http.StatusBadGateway {
-		ytStats.proxy502.Add(1)
-		return false
-	}
 	ytOK := ytResp.StatusCode == http.StatusNoContent
 	if !strings.Contains(strings.ToLower(cfg.ytTestURL), "generate_204") {
 		ytOK = ytResp.StatusCode >= 200 && ytResp.StatusCode < 300
 	}
 	if !ytOK {
-		ytStats.badStatusErr.Add(1)
+		stopProc()
+		ytStats.record("youtube", nil, ytResp.StatusCode, procLog.String())
 		return false
 	}
 	return true
