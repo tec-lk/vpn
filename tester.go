@@ -462,7 +462,8 @@ func applyCapsAndResolveCountries(working, grace []*node, cfg config) ([]*node, 
 			droppedCap++
 			continue
 		}
-		if cfg.maxPerCountry > 0 && perCC[cc] >= cfg.maxPerCountry {
+		// unknown-country nodes are not limited per country
+		if cfg.maxPerCountry > 0 && cc != "UN" && perCC[cc] >= cfg.maxPerCountry {
 			droppedCap++
 			continue
 		}
@@ -1543,40 +1544,13 @@ func testSingleNode(n *node, localPort int, cfg config, tcpTO, to time.Duration,
 }
 
 func resolveCountries(nodes []*node, token string) {
-	uniqueHosts := make(map[string]string)
-	var hosts []string
-	for _, n := range nodes {
-		if _, ok := uniqueHosts[n.host]; !ok {
-			uniqueHosts[n.host] = ""
-			hosts = append(hosts, n.host)
-		}
-	}
-	var hMu sync.Mutex
-	var hWG sync.WaitGroup
-	hSem := make(chan struct{}, 25)
-	for _, h := range hosts {
-		hWG.Add(1)
-		go func(host string) {
-			defer hWG.Done()
-			hSem <- struct{}{}
-			defer func() { <-hSem }()
-			ip := ""
-			if p := net.ParseIP(host); p != nil {
-				ip = p.String()
-			} else {
-				ip = lookupBestIP(host, net.DefaultResolver)
-			}
-			hMu.Lock()
-			uniqueHosts[host] = ip
-			hMu.Unlock()
-		}(h)
-	}
-	hWG.Wait()
-
 	byIP := make(map[string][]*node)
 	var ips []string
 	for _, n := range nodes {
-		ip := uniqueHosts[n.host]
+		ip := n.host
+		if net.ParseIP(ip) == nil {
+			ip = lookupBestIP(n.host, net.DefaultResolver)
+		}
 		if ip == "" {
 			n.country = "UN"
 			continue
@@ -1590,63 +1564,88 @@ func resolveCountries(nodes []*node, token string) {
 	client := &http.Client{Timeout: 8 * time.Second}
 	stats := &countryStats{}
 	results := make(map[string]string, len(ips))
-	var pending []string
-	var authFailed atomic.Bool
+	var mu sync.Mutex
+	// each service has its own switch, so one failing does not disable the others
+	var liteDead, stdDead, isDead atomic.Bool
+	var countryIsOK atomic.Int64
 
-	if token != "" {
-		var mu sync.Mutex
+	lookupAll := func(list []string, workers int, fn func(string) string) []string {
+		var missing []string
 		var wg sync.WaitGroup
-		sem := make(chan struct{}, 8)
-		for _, ip := range ips {
+		sem := make(chan struct{}, workers)
+		for _, ip := range list {
 			wg.Add(1)
+			sem <- struct{}{}
 			go func(addr string) {
 				defer wg.Done()
-				sem <- struct{}{}
 				defer func() { <-sem }()
-				if !authFailed.Load() {
-					u := fmt.Sprintf("https://api.ipinfo.io/lite/%s?token=%s", url.PathEscape(addr), url.QueryEscape(token))
-					if cc := lookupIPInfo(client, u, "ipinfo_lite", false, stats, &authFailed); cc != "" {
-						stats.ipinfoLiteOK.Add(1)
-						mu.Lock()
-						results[addr] = cc
-						mu.Unlock()
-						return
-					}
-					if !authFailed.Load() {
-						u2 := fmt.Sprintf("https://ipinfo.io/%s/json?token=%s", url.PathEscape(addr), url.QueryEscape(token))
-						if cc := lookupIPInfo(client, u2, "ipinfo_std", true, stats, &authFailed); cc != "" {
-							stats.ipinfoStdOK.Add(1)
-							mu.Lock()
-							results[addr] = cc
-							mu.Unlock()
-							return
-						}
-					}
-				}
+				cc := fn(addr)
 				mu.Lock()
-				pending = append(pending, addr)
-				mu.Unlock()
+				defer mu.Unlock()
+				if cc == "" {
+					missing = append(missing, addr)
+				} else {
+					results[addr] = cc
+				}
 			}(ip)
 		}
 		wg.Wait()
-	} else {
-		fmt.Println("  [country] IPINFO_TOKEN is empty — using ip-api.com batch fallback")
-		pending = ips
+		return missing
 	}
 
+	pending := ips
+	if token != "" {
+		pending = lookupAll(ips, 8, func(ip string) string {
+			for try := 0; try < 2 && !liteDead.Load(); try++ {
+				u := fmt.Sprintf("https://api.ipinfo.io/lite/%s?token=%s", url.PathEscape(ip), url.QueryEscape(token))
+				if cc := lookupIPInfo(client, u, "ipinfo_lite", false, stats, &liteDead); cc != "" {
+					stats.ipinfoLiteOK.Add(1)
+					return cc
+				}
+				time.Sleep(500 * time.Millisecond)
+			}
+			if !stdDead.Load() {
+				u := fmt.Sprintf("https://ipinfo.io/%s/json?token=%s", url.PathEscape(ip), url.QueryEscape(token))
+				if cc := lookupIPInfo(client, u, "ipinfo_std", true, stats, &stdDead); cc != "" {
+					stats.ipinfoStdOK.Add(1)
+					return cc
+				}
+			}
+			return ""
+		})
+	} else {
+		fmt.Println("  [country] IPINFO_TOKEN is empty")
+	}
+
+	// fallback 1: ip-api batch
+	var missing []string
 	for i := 0; i < len(pending); i += 100 {
 		if i > 0 {
-			time.Sleep(1500 * time.Millisecond)
+			time.Sleep(4 * time.Second)
 		}
-		end := i + 100
-		if end > len(pending) {
-			end = len(pending)
-		}
-		for ip, cc := range lookupIPAPIBatch(client, pending[i:end], stats) {
-			results[ip] = cc
-			stats.ipapiOK.Add(1)
+		batch := pending[i:min(i+100, len(pending))]
+		got := lookupIPAPIBatch(client, batch, stats)
+		for _, ip := range batch {
+			if cc := got[ip]; cc != "" {
+				results[ip] = cc
+				stats.ipapiOK.Add(1)
+			} else {
+				missing = append(missing, ip)
+			}
 		}
 	}
+
+	// fallback 2: country.is (no token needed)
+	lookupAll(missing, 4, func(ip string) string {
+		if isDead.Load() {
+			return ""
+		}
+		cc := lookupIPInfo(client, "https://api.country.is/"+url.PathEscape(ip), "country.is", true, stats, &isDead)
+		if cc != "" {
+			countryIsOK.Add(1)
+		}
+		return cc
+	})
 
 	unresolved := 0
 	for ip, group := range byIP {
@@ -1659,8 +1658,8 @@ func resolveCountries(nodes []*node, token string) {
 			n.country = cc
 		}
 	}
-	fmt.Printf("  [country] unique_ips=%d | resolved=%d | ipinfo_lite=%d | ipinfo_std=%d | ipapi=%d | nodes_UN=%d\n",
-		len(ips), len(results), stats.ipinfoLiteOK.Load(), stats.ipinfoStdOK.Load(), stats.ipapiOK.Load(), unresolved)
+	fmt.Printf("  [country] unique_ips=%d | resolved=%d | ipinfo_lite=%d | ipinfo_std=%d | ipapi=%d | country.is=%d | nodes_UN=%d\n",
+		len(ips), len(results), stats.ipinfoLiteOK.Load(), stats.ipinfoStdOK.Load(), stats.ipapiOK.Load(), countryIsOK.Load(), unresolved)
 	for _, s := range stats.snapshot() {
 		fmt.Printf("  [country-err] %s\n", s)
 	}
