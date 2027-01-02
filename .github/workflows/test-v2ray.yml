@@ -44,6 +44,17 @@ jobs:
           sudo mv "${SB_BIN}" /usr/local/bin/sing-box
           rm -rf /tmp/sb
           sing-box version
+          
+      - name: Check IPINFO_TOKEN
+        env:
+          IPINFO_TOKEN: ${{ secrets.IPINFO_TOKEN }}
+        run: |
+          if [ -z "$IPINFO_TOKEN" ]; then
+            echo "IPINFO_TOKEN is EMPTY"
+          else
+            echo "Token length: ${#IPINFO_TOKEN}"
+            curl -i -sS "https://api.ipinfo.io/lite/8.8.8.8?token=${IPINFO_TOKEN}" | head -n 15
+          fi
 
       - name: Build and test V2Ray TLS configs
         env:
